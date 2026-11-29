@@ -1503,3 +1503,113 @@
 .chatResizer[data-dragging='true']::after {
   background: var(--dsw-alias-border-l2, #3b82f6);
 }
+
+/* ============ 对话文件拖拽上图 & 传统模式左侧唤醒热区 ============ */
+
+/* 传统模式下拖动文件时，在屏幕左侧浮现的「松手开启 GIS 窗口并上图」热区（不遮挡右侧对话输入框） */
+.wakeDropZone {
+  position: fixed;
+  top: 48px;
+  bottom: 16px;
+  width: min(44vw, 520px);
+  z-index: 95;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: 12px;
+  border-radius: 16px;
+  border: 2px dashed rgba(59, 130, 246, 0.65);
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.88), rgba(30, 58, 138, 0.72));
+  backdrop-filter: blur(10px);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
+  transition: transform 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+
+.wakeDropZoneActive {
+  border-color: #60a5fa;
+  background: linear-gradient(135deg, rgba(23, 37, 84, 0.94), rgba(37, 99, 235, 0.82));
+  transform: scale(1.01);
+}
+
+.wakeDropCard,
+.mapDropCard {
+  pointer-events: none;
+  text-align: center;
+  padding: 24px 28px;
+  max-width: 420px;
+  color: #f1f5f9;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.wakeDropIcon {
+  font-size: 36px;
+  line-height: 1.1;
+  margin-bottom: 10px;
+}
+
+.wakeDropTitle,
+.mapDropTitle {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  margin-bottom: 8px;
+  color: #ffffff;
+}
+
+.wakeDropSub,
+.mapDropSub {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+
+/* GIS 模式下拖文件进入左侧地图框的高亮蒙层 */
+.mapDropOverlay {
+  position: absolute;
+  inset: 10px;
+  z-index: 60;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 14px;
+  border: 2.5px dashed #60a5fa;
+  background: rgba(15, 23, 42, 0.66);
+  backdrop-filter: blur(4px);
+}
+
+/* 地图顶部上图进度/结果通知条 */
+.entryToast {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 65;
+  max-width: min(86%, 560px);
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: #f8fafc;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.entryToastLoading {
+  background: rgba(30, 58, 138, 0.94);
+  border: 1px solid rgba(96, 165, 250, 0.55);
+}
+
+.entryToastOk {
+  background: rgba(6, 95, 70, 0.94);
+  border: 1px solid rgba(52, 211, 153, 0.55);
+}
+
+.entryToastFail {
+  background: rgba(153, 27, 27, 0.94);
+  border: 1px solid rgba(248, 113, 113, 0.55);
+}

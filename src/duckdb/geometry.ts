@@ -16,9 +16,28 @@ const COORD_PAIRS: Array<[string, string]> = [
   ['longitude', 'latitude'],
   ['lng', 'lat'],
   ['lon_wgs84', 'lat_wgs84'],
+  ['wgs84_lng', 'wgs84_lat'],
   ['lon_gcj02', 'lat_gcj02'],
+  ['gcj02_lng', 'gcj02_lat'],
+  ['gcj_lng', 'gcj_lat'],
   ['lon_bd09', 'lat_bd09'],
+  ['bd09_lng', 'bd09_lat'],
+  ['经度', '纬度'],
+  ['中心经度', '中心纬度'],
+  ['东经', '北纬'],
+  ['高德经度', '高德纬度'],
+  ['百度经度', '百度纬度'],
+  ['x坐标', 'y坐标'],
+  ['横坐标', '纵坐标'],
 ]
+
+/** 根据经纬度列名识别显式声明的国内坐标系（高德 GCJ-02 / 百度 BD-09），便于导入时自动归一至 WGS-84。 */
+export function coordPairCrsKind(lonCol: string, latCol: string): 'WGS84' | 'GCJ02' | 'BD09' {
+  const joined = `${lonCol}|${latCol}`.toLowerCase()
+  if (joined.includes('bd09') || joined.includes('百度')) return 'BD09'
+  if (joined.includes('gcj') || joined.includes('高德') || joined.includes('火星')) return 'GCJ02'
+  return 'WGS84'
+}
 
 // ---------------------------------------------------------------- 源坐标系：检出结论与如实上报
 
@@ -100,11 +119,19 @@ export function detectCoordColumns(columns: string[], lonField?: string, latFiel
     if (!has(lonField) || !has(latField)) return { lon: null, lat: null }
     return { lon: lonField as string, lat: latField as string }
   }
+  const lowerMap = new Map<string, string>()
+  for (const c of columns) {
+    const k = c.trim().toLowerCase()
+    if (!lowerMap.has(k)) lowerMap.set(k, c)
+  }
   for (const [lo, la] of COORD_PAIRS) {
     if (columns.includes(lo) && columns.includes(la)) return { lon: lo, lat: la }
+    const ciLo = lowerMap.get(lo.toLowerCase())
+    const ciLa = lowerMap.get(la.toLowerCase())
+    if (ciLo && ciLa) return { lon: ciLo, lat: ciLa }
   }
-  const lon = columns.find((c) => /^lon/i.test(c))
-  const lat = columns.find((c) => /^lat/i.test(c))
+  const lon = columns.find((c) => /^(lon|lng|经度)/i.test(c.trim()) || /经度$/.test(c.trim()))
+  const lat = columns.find((c) => /^(lat|纬度)/i.test(c.trim()) || /纬度$/.test(c.trim()))
   return lon && lat ? { lon, lat } : { lon: null, lat: null }
 }
 /** SQL 标识符双引号转义（兼容中文列名）。 */

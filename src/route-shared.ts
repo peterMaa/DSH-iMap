@@ -9,6 +9,7 @@ import type { Config } from './index.js'
 import type { DbManager } from './db-manager.js'
 import type { GisLayer } from './geo-processing.js'
 import type { PostgisConfig } from './postgis.js'
+import type { AmapConfig } from './amap-config.js'
 import type { TiandituConfig } from './tianditu-config.js'
 import type { VisionConfig } from './vision-chain.js'
 import type { WebgisState } from './session-state.js'
@@ -29,7 +30,14 @@ export interface RouteApi {
   db: DbManager
   effectivePostgis: () => PostgisConfig
   effectiveVision: () => VisionConfig | null
+  effectiveAmap: () => AmapConfig
   effectiveTianditu: () => TiandituConfig
+  /** GUI 高德开放平台配置（内存态）：路由读写；effectiveAmap 读取同一变量。 */
+  amapCfg: { get: () => AmapConfig | null; set: (cfg: AmapConfig) => void }
+  amapFile: string
+  /** 会话激活 GIS 窗口信号（会话 id → 自增序号；前端轮询 /webgis/status 监听自动展开左侧地图）。 */
+  activateGisSessions: Map<string, number>
+  bumpActivateGis: (sessionId?: string) => void
   /** GUI 天地图配置（内存态）：路由读写；effectiveTianditu 读取同一变量。 */
   tiandituCfg: { get: () => TiandituConfig | null; set: (cfg: TiandituConfig) => void }
   tiandituFile: string

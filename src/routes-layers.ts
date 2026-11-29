@@ -2,16 +2,19 @@
  * 图层面板与文件路由：layer-action（显隐/移除）/ import（导入文件为新图层）/ export（图层导出下载）。
  * 拆分自 src/index.ts 的 HTTP 路由大 handler；行为零变化。
  */
+import { existsSync } from 'node:fs'
+import { isAbsolute, resolve as resolvePath } from 'node:path'
 import {
   download, exportName, json, jsonError, MAX_IMPORT_BODY, MAX_IMPORT_BYTES,
   MAX_LAYER_ACTION_BODY, notFound, readBody,
 } from './http-utils.js'
 import { toCsv, toGeoJSON, toShpZip } from './geo-export.js'
 import { stripBom } from './text-utils.js'
-import { loadCsvText, parseShapefileBuffer } from './dataset-load.js'
+import { loadCsvTextAsync, loadDataset, loadXlsxBuffer, parseShapefileBuffer } from './dataset-load.js'
 import { makeResultLayer, normalizeFC } from './geo-processing.js'
 import { moveLayerTo } from './layer-order.js'
 import { ingestBigGeojson, type IngestBigResult } from './duckdb-tools.js'
+import type { AutoGeometryMode } from './amap-geocode.js'
 import type { FeatureCollection } from 'geojson'
 import type { GeoJson } from './session-state.js'
 import type { RouteApi, RouteHandler } from './route-shared.js'
@@ -62,29 +65,45 @@ export const handleLayerAction: RouteHandler = (req, res, _url, _pathname, _sess
   })()
 }
 
-export const handleImport: RouteHandler = (req, res, _url, _pathname, _sessionId, state, api) => {
-  // 导入文件为新图层（shp/zip/csv/geojson，base64 上报）：作为 import_<n> 加入，基础数据集保留。
+export const handleImport: RouteHandler = (req, res, _url, _pathname, sessionId, state, api) => {
+  // 导入文件为新图层（xlsx/xls/shp/zip/csv/geojson，base64 上报）：作为 import_<n> 加入，基础数据集保留。
   return void (async () => {
     try {
       const raw = await readBody(req, MAX_IMPORT_BODY)
-      const data = JSON.parse(raw) as { name?: unknown; data?: unknown }
+      const data = JSON.parse(raw) as {
+        name?: unknown; data?: unknown; sheet?: unknown; geometryMode?: unknown
+      }
       const name = typeof data.name === 'string' && data.name ? data.name : 'import'
       const b64 = typeof data.data === 'string' ? data.data : ''
       if (!b64) return void jsonError(res, 400, '缺少文件内容 data')
       const buf = Buffer.from(b64, 'base64')
       if (buf.byteLength > MAX_IMPORT_BYTES) return void jsonError(res, 400, '文件超过 32MB 上限')
       const cleanName = name.replace(/[\\/:*?"<>|]/g, '_')
-      const ext = cleanName.toLowerCase().match(/\.(zip|shp|csv|geojson|json)$/)?.[1] ?? null
+      const ext = cleanName.toLowerCase().match(/\.(zip|shp|csv|xlsx|xls|geojson|json)$/)?.[1] ?? null
+      const amapKey = api.effectiveAmap().key
+      const geometryMode: AutoGeometryMode =
+        data.geometryMode === 'point' || data.geometryMode === 'polygon' ? data.geometryMode : 'auto'
+      const sheetOpt = typeof data.sheet === 'string' || typeof data.sheet === 'number' ? data.sheet : undefined
+
       let geojson: GeoJson
+      let note = ''
+      let sheetSuffix = ''
       if (ext === 'zip' || ext === 'shp') {
         geojson = await parseShapefileBuffer(buf, ext)
+      } else if (ext === 'xlsx' || ext === 'xls') {
+        const xl = await loadXlsxBuffer(buf, { amapKey, sheet: sheetOpt, geometryMode })
+        geojson = xl.geojson
+        note = xl.note
+        if (xl.sheets.length > 1) sheetSuffix = `-${xl.sheetName}`
       } else if (ext === 'csv') {
-        geojson = loadCsvText(buf.toString('utf8'))
+        const csvRes = await loadCsvTextAsync(buf.toString('utf8'), { amapKey, geometryMode })
+        geojson = csvRes.geojson
+        note = csvRes.note
       } else {
         geojson = normalizeFC(JSON.parse(stripBom(buf.toString('utf8'))) as never) as unknown as GeoJson
       }
-      const baseName = cleanName.replace(/\.(zip|shp|csv|geojson|json)$/i, '') || 'import'
-      // >10 万（任何格式：zip/shp/csv/geojson）统一灌 DuckDB → arrow + zoom 分级；失败回退纯 geojson。
+      const baseName = (cleanName.replace(/\.(zip|shp|csv|xlsx|xls|geojson|json)$/i, '') || 'import') + sheetSuffix
+      // >10 万（任何格式：xlsx/zip/shp/csv/geojson）统一灌 DuckDB → arrow + zoom 分级；失败回退纯 geojson。
       let big: IngestBigResult | null = null
       try { big = await ingestBigGeojson(geojson as unknown as FeatureCollection) } catch { big = null }
       const layer = makeResultLayer({
@@ -103,16 +122,105 @@ export const handleImport: RouteHandler = (req, res, _url, _pathname, _sessionId
           : {}),
       })
       state.layers = [...state.layers, layer]
+      api.bumpActivateGis(sessionId)
       json(res, {
         ok: true,
         layerId: layer.id,
         name: layer.name,
         featureCount: layer.featureCount,
         bbox: layer.bbox,
-        message: `导入 ${baseName} 完成：${layer.featureCount} 个要素${big ? `（共 ${big.totalCount}，走 DuckDB arrow）` : ''}`,
+        note,
+        message: `导入 ${baseName} 完成：${layer.featureCount} 个要素${note ? `（${note}）` : ''}${big ? `（共 ${big.totalCount}，走 DuckDB arrow）` : ''}`,
       })
     } catch (err) {
       return void jsonError(res, 400, err instanceof Error ? err.message : '导入失败')
+    }
+  })()
+}
+
+/** 解析会话工作区下的相对/绝对文件路径（供对话内文件右键「用 GIS 窗口打开」或路径拖拽直读）。 */
+async function resolveSessionFilePath(
+  rawPath: string,
+  sessionId: string | undefined,
+  api: RouteApi,
+): Promise<string> {
+  const cleaned = decodeURIComponent(rawPath.trim().replace(/^file:\/\//i, '').replace(/^@/, ''))
+  if (!cleaned) throw new Error('文件路径为空')
+  if (isAbsolute(cleaned) || /^[a-zA-Z]:[\\/]/.test(cleaned)) {
+    if (!existsSync(cleaned)) throw new Error(`文件不存在：${cleaned}`)
+    return cleaned
+  }
+  // 尝试从 DSH 会话工作目录解析相对路径
+  const hostCtx = api.ctx as unknown as {
+    agents?: { get?: (id: string) => unknown }
+    workingDirectory?: { ensure?: (agent: unknown, signal?: AbortSignal) => Promise<string> }
+  }
+  if (sessionId && hostCtx.agents?.get && hostCtx.workingDirectory?.ensure) {
+    try {
+      const live = hostCtx.agents.get(sessionId)
+      if (live) {
+        const cwd = await hostCtx.workingDirectory.ensure(live)
+        const candidate = resolvePath(cwd, cleaned)
+        if (existsSync(candidate)) return candidate
+      }
+    } catch {
+      // 回退到进程 cwd
+    }
+  }
+  const fromCwd = resolvePath(process.cwd(), cleaned)
+  if (existsSync(fromCwd)) return fromCwd
+  throw new Error(`找不到本地文件：${cleaned}`)
+}
+
+export const handleLoadLocal: RouteHandler = (req, res, _url, _pathname, sessionId, state, api) => {
+  // 对话内文件直接按宿主机路径加载上图（免浏览器往返上传，支持 xlsx/csv/geojson/shp/zip/gpkg/kml）。
+  return void (async () => {
+    try {
+      const raw = await readBody(req, 64 * 1024)
+      const data = JSON.parse(raw) as { path?: unknown; sheet?: unknown; geometryMode?: unknown }
+      const inputPath = typeof data.path === 'string' ? data.path.trim() : ''
+      if (!inputPath) return void jsonError(res, 400, '缺少文件路径 path')
+      const resolved = await resolveSessionFilePath(inputPath, sessionId, api)
+      const geometryMode: AutoGeometryMode =
+        data.geometryMode === 'point' || data.geometryMode === 'polygon' ? data.geometryMode : 'auto'
+      const sheetOpt = typeof data.sheet === 'string' || typeof data.sheet === 'number' ? data.sheet : undefined
+      const ds = await loadDataset(resolved, {
+        amapKey: api.effectiveAmap().key,
+        sheet: sheetOpt,
+        geometryMode,
+      })
+      const fc = normalizeFC(ds.geojson as never)
+      let big: IngestBigResult | null = null
+      try { big = await ingestBigGeojson(fc) } catch { big = null }
+      const baseName = ds.name.replace(/\.(zip|shp|csv|xlsx|xls|geojson|json)$/i, '') || 'dataset'
+      const layer = makeResultLayer({
+        id: `import_${++api.seqs.importSeq}`,
+        name: baseName,
+        geojson: (big?.geojson ?? fc) as unknown as GeoJson,
+        source: 'import',
+        ...(big
+          ? {
+              duckTable: big.duckTable,
+              duckGeom: big.duckGeom,
+              totalCount: big.totalCount,
+              families: big.families,
+              fullBbox: big.fullBbox,
+            }
+          : {}),
+      })
+      state.layers = [...state.layers, layer]
+      api.bumpActivateGis(sessionId)
+      json(res, {
+        ok: true,
+        layerId: layer.id,
+        name: layer.name,
+        featureCount: layer.featureCount,
+        bbox: layer.bbox,
+        note: ds.note ?? '',
+        message: `已上图 ${baseName}：${layer.featureCount} 个要素${ds.note ? `（${ds.note}）` : ''}`,
+      })
+    } catch (err) {
+      return void jsonError(res, 400, err instanceof Error ? err.message : '加载本地文件失败')
     }
   })()
 }

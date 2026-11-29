@@ -6,6 +6,7 @@
 import { writeFile } from 'node:fs/promises'
 import { json, jsonError, readBody } from './http-utils.js'
 import { configKey, DEFAULT_CLUSTER, type PostgisClusterConfig, type PostgisConfig } from './postgis.js'
+import { AMAP_KEY_REF, amapView, type AmapConfig } from './amap-config.js'
 import { TIANDITU_KEY_REF, tiandituView, type TiandituConfig } from './tianditu-config.js'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { RouteApi, RouteHandler } from './route-shared.js'
@@ -51,6 +52,46 @@ export const handleVisionConfigPost: RouteHandler = (req, res, _url, _pathname, 
         api.ctx.logger.warn('[webgis] 视觉模型配置持久化失败: %s', err instanceof Error ? err.message : String(err))
       })
       json(res, { ok: true, provider, model })
+    } catch (err) {
+      jsonError(res, 400, err instanceof Error ? err.message : '请求体无效')
+    }
+  })()
+}
+
+export const handleAmapConfigGet: RouteHandler = (_req, res, _url, _pathname, _sessionId, _state, api) => {
+  // 高德密钥不回显明文：仅返回「前 4 + **** + 后 4」掩码与是否已配置。
+  json(res, amapView(api.effectiveAmap()))
+}
+
+export const handleAmapConfigPost: RouteHandler = (req, res, _url, _pathname, _sessionId, _state, api) => {
+  // 保存或清除高德开放平台 Web 服务 Key；密钥存入 DSH 凭据存储，磁盘仅保留引用。
+  return void (async () => {
+    try {
+      const raw = await readBody(req, 16 * 1024)
+      const data = JSON.parse(raw) as Record<string, unknown>
+      if (data.clear === true) {
+        await api.ctx.credentials.set(credentialRef(AMAP_KEY_REF), '').catch(() => {})
+        const cleared: AmapConfig = { key: '' }
+        api.amapCfg.set(cleared)
+        await writeFile(api.amapFile, JSON.stringify({ keyRef: AMAP_KEY_REF }), 'utf8').catch(() => {})
+        return void json(res, { ok: true, ...amapView(cleared) })
+      }
+      const keyInput = typeof data.key === 'string' ? data.key.trim() : ''
+      if (keyInput.length > 500) return jsonError(res, 400, '密钥过长')
+      const current = api.effectiveAmap()
+      let key = current.key
+      if (keyInput && !keyInput.includes('****') && keyInput !== amapView(current).keyMask) {
+        await api.ctx.credentials.set(credentialRef(AMAP_KEY_REF), keyInput).catch((err: unknown) => {
+          api.ctx.logger.warn('[webgis] 高德密钥写入凭据存储失败: %s', err instanceof Error ? err.message : String(err))
+        })
+        key = keyInput
+      }
+      const next: AmapConfig = { key }
+      api.amapCfg.set(next)
+      await writeFile(api.amapFile, JSON.stringify({ keyRef: AMAP_KEY_REF }), 'utf8').catch((err: unknown) => {
+        api.ctx.logger.warn('[webgis] 高德配置持久化失败: %s', err instanceof Error ? err.message : String(err))
+      })
+      json(res, { ok: true, ...amapView(next) })
     } catch (err) {
       jsonError(res, 400, err instanceof Error ? err.message : '请求体无效')
     }

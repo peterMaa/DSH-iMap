@@ -114,8 +114,15 @@ export function captureMapScreenshot(map: MapLibreMap, lng: number, lat: number,
   if (withPin) drawPin(ctx, pinX, pinY, Math.max(5, 10 * scale))
 
   const center = map.getCenter()
+  let dataUrl = ''
+  try {
+    dataUrl = out.toDataURL('image/png')
+  } catch {
+    // 跨域瓦片未带 CORS 头导致画布污染时，安全降级返回 null（仅上报坐标与要素，不中断点击交互）
+    return null
+  }
   return {
-    dataUrl: out.toDataURL('image/png'),
+    dataUrl,
     scale,
     pin: { x: pinX, y: pinY },
     pinned: withPin,
@@ -187,8 +194,10 @@ export function recordPick(
   captureSeq?: number,
   sessionId?: string,
   withPin = true,
+  displayLngLat?: [number, number],
 ): ScreenshotPayload | null {
-  const shot = captureMapScreenshot(map, lng, lat, withPin)
+  const [pinLng, pinLat] = displayLngLat ?? [lng, lat]
+  const shot = captureMapScreenshot(map, pinLng, pinLat, withPin)
   const payload: Record<string, unknown> = { lng, lat, features }
   if (captureSeq !== undefined) payload.captureSeq = captureSeq
   if (shot) payload.screenshot = shot

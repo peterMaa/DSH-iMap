@@ -45,8 +45,8 @@ export function registerDuckDbTools(
   opts: DuckDbToolsOptions = {},
 ): void {
   const engine = opts.engine ?? getDuckDb(opts.duckdb)
-  const sess = makeSessionResolver(engine, stateFor)
-  const deps: DuckToolDeps = { ctx, engine, sess }
+  const sess = makeSessionResolver(engine, stateFor, opts.onLayerPushed)
+  const deps: DuckToolDeps = { ctx, engine, sess, getAmapKey: opts.getAmapKey, onLayerPushed: opts.onLayerPushed }
   registerLoadDatasetTool(ctx, deps)
   registerLayerFilterTools(ctx, deps)
   registerSqlTools(ctx, deps)

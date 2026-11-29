@@ -46,9 +46,11 @@ export const handleState: RouteHandler = (_req, res, _url, _pathname, _sessionId
   })
 }
 
-export const handleStatus: RouteHandler = (_req, res, _url, _pathname, _sessionId, _state) => {
-  // 启停状态：客户端（GisSurface / 设置卡片）轮询用；关闭时也常驻可用。
-  json(res, { enabled: isPluginEnabled() })
+export const handleStatus: RouteHandler = (_req, res, _url, _pathname, _sessionId, _state, api) => {
+  // 启停状态 + 会话自动展开 GIS 地图信号：客户端（GisSurface / 设置卡片）轮询用；关闭时也常驻可用。
+  const activateGis: Record<string, number> = {}
+  for (const [k, v] of api.activateGisSessions.entries()) activateGis[k] = v
+  json(res, { enabled: isPluginEnabled(), activateGis })
 }
 
 export const handlePluginConfig: RouteHandler = (req, res, _url, _pathname, _sessionId, _state, api) => {

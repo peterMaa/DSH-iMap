@@ -16,6 +16,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { GisSurface } from './GisSurface.js'
 import { ModeToggle } from './ModeToggle.js'
 import { WebgisConfigCard } from './WebgisConfigCard.js'
+import { installConversationFileEntry } from './file-entry.js'
 import { installWebgisLocale, WEBGIS_NS } from './webgis-i18n.js'
 
 // cordis 服务等待：slots（槽位注册表，由 dsh-client-ui-renderer 提供）与 locale（由
@@ -41,6 +42,7 @@ export function apply(ctx: Context): void {
   // namespace+locale 时抛错），一抛就会带掉下面两个槽位 → 客户端整体不挂载。
   installWebgisLocale(ctx)
   console.info('[webgis] locale registered')
+  installConversationFileEntry(ctx)
 
   // WebGIS 插件配置面（启停开关 + 视觉 + 数据库，合并为一张卡）。
   //

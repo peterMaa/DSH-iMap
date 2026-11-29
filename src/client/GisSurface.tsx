@@ -1,8 +1,14 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import type { GlobalStandardProps, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { useWebgisMode, webgisModeStore } from './webgisMode.js'
 import { ensure } from './chunk-loader.js'
 import { ModeSelector } from './ModeSelector.js'
+import {
+  handleGisDropTransfer,
+  hasFileDragPayload,
+  syncActiveSessionForFileEntry,
+  useFileEntryToast,
+} from './file-entry.js'
 import type { WebgisT } from './webgis-i18n.js'
 import styles from './webgis.module.css'
 
@@ -74,6 +80,10 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
   // 仅用于「离开空白会话时清模式」那个 effect；判断取值请一律走上面的窄选择器。
   const sessions = useSessions((s) => s)
   const mode = useWebgisMode(current)
+  const entryToast = useFileEntryToast()
+  syncActiveSessionForFileEntry(current)
+  const currentRef = useRef<typeof current>(current)
+  currentRef.current = current
   const prevCurrent = useRef<typeof current>(current)
   const gisRef = useRef<HTMLDivElement>(null)
   const lastLeft = useRef<number | null>(null)
@@ -81,8 +91,14 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
   const lastRightbar = useRef<number | null>(null)
   /** 当前对话列宽度（拖动时实时更新；视口变化时重新钳制）。 */
   const chatWidthRef = useRef(CHAT_W_DEFAULT)
+  /** 全局文件拖拽状态与左侧唤醒热区悬停态。 */
+  const [fileDragging, setFileDragging] = useState(false)
+  const [wakeHover, setWakeHover] = useState(false)
+  const [mapDropHover, setMapDropHover] = useState(false)
+  const [wakeLeftPx, setWakeLeftPx] = useState(0)
+  const seenActivateRef = useRef<Record<string, number> | null>(null)
 
-  // ---- 启停开关：轮询 /webgis/status；关闭 → 整个 surface 隐藏（组件保持挂载，轮询继续才能检测重新开启） ----
+  // ---- 启停开关 + 宿主自动开窗信号：轮询 /webgis/status ----
   const [pluginEnabled, setPluginEnabledState] = useState(true)
   useEffect(() => {
     let cancelled = false
@@ -90,8 +106,24 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
       try {
         const res = await fetch('/webgis/status', { cache: 'no-store' })
         if (!res.ok) return
-        const s = (await res.json()) as { enabled: boolean }
-        if (!cancelled) setPluginEnabledState(!!s.enabled)
+        const s = (await res.json()) as { enabled: boolean; activateGis?: Record<string, number> }
+        if (cancelled) return
+        setPluginEnabledState(!!s.enabled)
+        const act = s.activateGis ?? {}
+        if (seenActivateRef.current === null) {
+          seenActivateRef.current = { ...act }
+        } else {
+          const cid = currentRef.current ?? 'anon'
+          const nextSeq = act[cid] ?? 0
+          const prevSeq = seenActivateRef.current[cid] ?? 0
+          if (nextSeq > prevSeq) {
+            seenActivateRef.current[cid] = nextSeq
+            if (s.enabled) webgisModeStore.setMode(currentRef.current, 'gis')
+          }
+          for (const [k, v] of Object.entries(act)) {
+            if ((seenActivateRef.current[k] ?? 0) < v) seenActivateRef.current[k] = v
+          }
+        }
       } catch {
         // 网络错误忽略，下一轮重试
       }
@@ -103,6 +135,67 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
       clearInterval(timer)
     }
   }, [])
+
+  // ---- 窗口级文件拖拽检测：在传统对话模式下开始拖动文件时，屏幕左侧自动浮现「松手开启 GIS 窗口并上图」唤醒热区 ----
+  useEffect(() => {
+    if (pluginEnabled === false) return
+    let dragDepth = 0
+    const measureSidebarRight = (): number => {
+      const sb = document.querySelector('[data-slot="sidebar"]')
+      if (!sb) return 0
+      const walk = (el: Element): Element | null => {
+        const r = el.getBoundingClientRect()
+        if (r.width > 0 && r.height > 0) return el
+        for (const c of Array.from(el.children)) {
+          const hit = walk(c)
+          if (hit) return hit
+        }
+        return null
+      }
+      const box = walk(sb)
+      return box ? Math.round(box.getBoundingClientRect().right) : 0
+    }
+    const onWinDragEnter = (e: DragEvent): void => {
+      if (!hasFileDragPayload(e.dataTransfer)) return
+      dragDepth++
+      setWakeLeftPx(measureSidebarRight())
+      setFileDragging(true)
+    }
+    const onWinDragOver = (e: DragEvent): void => {
+      if (!hasFileDragPayload(e.dataTransfer)) return
+      if (!fileDragging) {
+        setWakeLeftPx(measureSidebarRight())
+        setFileDragging(true)
+      }
+    }
+    const onWinDragLeave = (e: DragEvent): void => {
+      dragDepth = Math.max(0, dragDepth - 1)
+      if (e.relatedTarget === null || dragDepth === 0) {
+        dragDepth = 0
+        setFileDragging(false)
+        setWakeHover(false)
+        setMapDropHover(false)
+      }
+    }
+    const resetDrag = (): void => {
+      dragDepth = 0
+      setFileDragging(false)
+      setWakeHover(false)
+      setMapDropHover(false)
+    }
+    window.addEventListener('dragenter', onWinDragEnter, true)
+    window.addEventListener('dragover', onWinDragOver, true)
+    window.addEventListener('dragleave', onWinDragLeave, true)
+    window.addEventListener('drop', resetDrag, true)
+    window.addEventListener('dragend', resetDrag, true)
+    return () => {
+      window.removeEventListener('dragenter', onWinDragEnter, true)
+      window.removeEventListener('dragover', onWinDragOver, true)
+      window.removeEventListener('dragleave', onWinDragLeave, true)
+      window.removeEventListener('drop', resetDrag, true)
+      window.removeEventListener('dragend', resetDrag, true)
+    }
+  }, [pluginEnabled, fileDragging])
 
   // 关闭时清掉当前会话的模式，重新开启后从干净状态恢复（新对话重新弹选择器）。
   useEffect(() => {
@@ -319,12 +412,59 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
   if (pluginEnabled === false) return null
 
   if (mode === 'gis') {
+    const onMapDragOver = (e: ReactDragEvent<HTMLDivElement>): void => {
+      if (!hasFileDragPayload(e.dataTransfer)) return
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'copy'
+      if (!mapDropHover) setMapDropHover(true)
+    }
+    const onMapDragLeave = (e: ReactDragEvent<HTMLDivElement>): void => {
+      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+        setMapDropHover(false)
+      }
+    }
+    const onMapDrop = (e: ReactDragEvent<HTMLDivElement>): void => {
+      if (!hasFileDragPayload(e.dataTransfer)) return
+      e.preventDefault()
+      e.stopPropagation()
+      setMapDropHover(false)
+      setFileDragging(false)
+      void handleGisDropTransfer(e.dataTransfer, current)
+    }
     return (
-      <div ref={gisRef} className={styles.gisLayer}>
+      <div
+        ref={gisRef}
+        className={styles.gisLayer}
+        onDragOver={onMapDragOver}
+        onDragLeave={onMapDragLeave}
+        onDrop={onMapDrop}
+      >
         {MapComp ? (
           <MapComp sessionId={current} t={t} />
         ) : (
           <div className={styles.gisLoading}>{mapLoading ? t('gis.mapLoading') : t('gis.mapLoadFailed')}</div>
+        )}
+        {entryToast && (
+          <div
+            className={`${styles.entryToast} ${
+              entryToast.kind === 'fail'
+                ? styles.entryToastFail
+                : entryToast.kind === 'ok'
+                  ? styles.entryToastOk
+                  : styles.entryToastLoading
+            }`}
+            role="status"
+          >
+            {entryToast.text}
+          </div>
+        )}
+        {mapDropHover && (
+          <div className={styles.mapDropOverlay}>
+            <div className={styles.mapDropCard}>
+              <div className={styles.mapDropTitle}>{t('entry.dropMapTitle')}</div>
+              <div className={styles.mapDropSub}>{t('entry.dropMapSub')}</div>
+            </div>
+          </div>
         )}
         {/* 地图/对话列分隔条：拖动调整对话列宽度（持久化） */}
         <div
@@ -338,11 +478,45 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
     )
   }
 
-  // 新对话空白页且尚未选模式 → 显示模式选择器
+  // 传统对话模式 / 新对话空白页：当用户拖动文件时，屏幕左侧自动浮现「松手开启 GIS 窗口并上图」唤醒热区（不遮挡右侧聊天输入框附件投递）
+  const wakeZone = fileDragging ? (
+    <div
+      className={`${styles.wakeDropZone}${wakeHover ? ` ${styles.wakeDropZoneActive}` : ''}`}
+      style={{ left: `${wakeLeftPx}px` }}
+      onDragOver={(e) => {
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'copy'
+        if (!wakeHover) setWakeHover(true)
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setWakeHover(false)
+      }}
+      onDrop={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        setWakeHover(false)
+        setFileDragging(false)
+        void handleGisDropTransfer(e.dataTransfer, current)
+      }}
+    >
+      <div className={styles.wakeDropCard}>
+        <div className={styles.wakeDropIcon} aria-hidden="true">🗺️</div>
+        <div className={styles.wakeDropTitle}>{t('entry.wakeTitle')}</div>
+        <div className={styles.wakeDropSub}>{t('entry.wakeSub')}</div>
+      </div>
+    </div>
+  ) : null
+
+  // 新对话空白页且尚未选模式 → 显示模式选择器（同时保留拖拽唤醒热区）
   if (blank && mode === null) {
-    return <ModeSelector onPick={(m) => webgisModeStore.setMode(current, m)} t={t} />
+    return (
+      <>
+        <ModeSelector onPick={(m) => webgisModeStore.setMode(current, m)} t={t} />
+        {wakeZone}
+      </>
+    )
   }
 
-  // 传统模式：地图不渲染；模式切换由标题栏的 ModeToggle 负责（它独立挂载，不依赖本组件）。
-  return null
+  // 传统模式：平时不占空间；拖拽文件时左侧浮现唤醒热区
+  return wakeZone
 }

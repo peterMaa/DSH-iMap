@@ -20,11 +20,13 @@ import { registerPixelTools } from './pixel-tools.js'
 import { registerLocatorTool } from './locator-tools.js'
 import type { VisionConfig, VisionAnalysisResult } from './vision-chain.js'
 import { analyzeScreenshotChain } from './vision-chain.js'
+import { AMAP_KEY_REF, type AmapConfig, type AmapStored } from './amap-config.js'
 import { TIANDITU_KEY_REF, type TiandituConfig, type TiandituStored } from './tianditu-config.js'
 import { makeResultLayer, summarize } from './geo-processing.js'
 import { registerGeoTools } from './geo-tools.js'
 import { GeoJobRunner } from './geo-jobs.js'
-import { CARTO_LIGHT_TILES } from './basemaps.js'
+import { AMAP_VEC_TILES } from './basemaps.js'
+import { registerGisAssistantSkill, registerGisAssistantTools } from './gis-assistant-skill.js'
 import type { PostgisConfig } from './postgis.js'
 import type { DbManager } from './db-manager.js'
 import { createDbManager } from './db-manager.js'
@@ -50,7 +52,11 @@ import {
   type LayerDigest, type ScreenshotMeta,
 } from './screenshot-utils.js'
 import { loadDataset } from './dataset-load.js'
-export { parseShapefileBuffer, loadShapefile, loadDataset, loadCsv, loadCsvText } from './dataset-load.js'
+export { parseShapefileBuffer, loadShapefile, loadDataset, loadCsv, loadCsvText, loadCsvTextAsync, loadXlsxBuffer } from './dataset-load.js'
+export { wgs84ToGcj02, gcj02ToWgs84, bd09ToWgs84, transformGeoJsonCoords } from './crs-gcj02.js'
+export { matchChinaAdmin, adminToPointGeometry, adminToPolygonGeometry } from './china-admin.js'
+export { parseXlsxBuffer, buildXlsxBuffer } from './xlsx-parse.js'
+export { resolveRowsToGeoFeatures, parseAmapDistrictPolyline } from './amap-geocode.js'
 import type { RouteApi, RouteDef } from './route-shared.js'
 import { route } from './route-shared.js'
 import { handlePick } from './routes-pick.js'
@@ -58,10 +64,11 @@ import {
   handleArrow, handleArrowAttr, handleArrowRid, handleDataset, handleGisResult,
   handleLayerAttrs, handleLayerRender, handleLayerRow, handlePluginConfig, handleState, handleStatus,
 } from './routes-state.js'
-import { handleExport, handleImport, handleLayerAction } from './routes-layers.js'
+import { handleExport, handleImport, handleLayerAction, handleLoadLocal } from './routes-layers.js'
 import { handleAttachment, handleExportImage } from './routes-export.js'
 import { handleBasemapExtract } from './routes-basemap.js'
 import {
+  handleAmapConfigGet, handleAmapConfigPost,
   handlePostgisAction, handlePostgisConfigGet, handlePostgisConfigPost,
   handleTiandituConfigGet, handleTiandituConfigPost,
   handleVisionConfigGet, handleVisionConfigPost,
@@ -77,8 +84,10 @@ export const name = 'webgis'
 export const inject = ['tools', 'webServer', 'attachments', 'llm', 'credentials', 'settings']
 
 export interface Config {
-  /** 底图瓦片模板 URL，支持 {z}/{x}/{y} 占位。 */
+  /** 底图瓦片模板 URL，支持 {z}/{x}/{y} 占位（默认为高德标准电子地图）。 */
   baseTileUrl: string
+  /** 高德开放平台 Web 服务密钥（https://lbs.amap.com 申请）；用于精细地址地理编码与行政区边界检索。 */
+  amapKey?: string
   /** 天地图密钥 tk（https://console.tianditu.gov.cn 申请）；配置后底图切换器启用「天地图矢量」。 */
   tiandituKey?: string
   /** 默认数据集：插件包内相对路径 / 绝对路径 / http(s) URL。 */
@@ -98,7 +107,8 @@ export interface Config {
   duckdb?: DuckDbOptions
 }
 export const Config: z<Config> = z.object({
-  baseTileUrl: z.string().default(CARTO_LIGHT_TILES),
+  baseTileUrl: z.string().default(AMAP_VEC_TILES),
+  amapKey: z.string().default(''),
   tiandituKey: z.string().default(''),
   defaultDataset: z.string().default(''),
   vision: z.object({
@@ -213,7 +223,14 @@ export function apply(ctx: Context, config: Config): void {
 
   /** 会话销毁：先释放该会话图层引用的外部资源（DuckDB 内存表 DROP + Arrow IPC 缓存），再回收状态。
    *  此前只 dispose() 删 Map，duckTable/arrow 字节会泄漏到进程级；大图层多会话时内存只涨不还。 */
+  const activateGisSessions = new Map<string, number>()
+  const bumpActivateGis = (sessionId?: string): void => {
+    const key = sessionId && sessionId.trim() !== '' ? sessionId : 'anon'
+    activateGisSessions.set(key, (activateGisSessions.get(key) ?? 0) + 1)
+  }
+
   ctx.on('session/disposed', (session: { id: string }) => {
+    activateGisSessions.delete(session.id)
     const st = states.has(session.id) ? stateFor(session.id) : null
     if (st) for (const layer of st.layers) dropLayerResources(layer)
     arrowCacheClearSession(session.id)
@@ -265,6 +282,32 @@ export function apply(ctx: Context, config: Config): void {
 
   // 叠加地图服务（WMTS/WMS/XYZ）：设置卡片读写 ~/.dsh/webgis-services.json。
   const servicesFile = join(homedir(), '.dsh', 'webgis-services.json')
+
+  // 高德开放平台配置：GUI 卡片读写 ~/.dsh/webgis-amap.json；密钥只存凭据存储，文件仅保留引用。
+  const amapFile = join(homedir(), '.dsh', 'webgis-amap.json')
+  let amapCfg: AmapConfig | null = null
+  readFile(amapFile, 'utf8').then(async (raw) => {
+    const parsed = JSON.parse(raw) as AmapStored & { key?: string }
+    if (!parsed || typeof parsed !== 'object') return
+    let key = ''
+    if (typeof parsed.key === 'string' && parsed.key) {
+      await ctx.credentials.set(credentialRef(AMAP_KEY_REF), parsed.key).catch(() => {})
+      key = parsed.key
+      await writeFile(amapFile, JSON.stringify({ keyRef: AMAP_KEY_REF }), 'utf8').catch(() => {})
+    } else {
+      const resolved = await ctx.credentials.resolve(credentialRef(AMAP_KEY_REF)).catch(() => null)
+      key = resolved?.value ?? ''
+    }
+    amapCfg = { key }
+  }).catch(() => {})
+
+  /** 生效的高德开放平台配置：GUI 凭据优先，config.amapKey / 环境变量 WEBGIS_AMAP_KEY 作兜底。 */
+  function effectiveAmap(): AmapConfig {
+    const envKey = process.env[AMAP_KEY_REF] ?? ''
+    const fallback = config.amapKey || envKey || ''
+    if (!amapCfg) return { key: fallback }
+    return { key: amapCfg.key || fallback }
+  }
 
   // 天地图配置：GUI 卡片读写 ~/.dsh/webgis-tianditu.json；密钥只存凭据存储，文件仅保留引用与服务选择。
   // 旧版明文 key 一次性迁移；没有 GUI 配置时沿用 cordis.patch.yml 的 config.tiandituKey。
@@ -416,15 +459,20 @@ export function apply(ctx: Context, config: Config): void {
     db,
     effectivePostgis,
     effectiveVision,
+    effectiveAmap,
     effectiveTianditu,
     dropLayerResources,
     visionCfg: { get: () => visionCfg, set: (v) => { visionCfg = v } },
     postgisCfg: { get: () => postgisCfg, set: (v) => { postgisCfg = v } },
+    amapCfg: { get: () => amapCfg, set: (v) => { amapCfg = v } },
     tiandituCfg: { get: () => tiandituCfg, set: (v) => { tiandituCfg = v } },
     visionFile,
     postgisFile,
     servicesFile,
+    amapFile,
     tiandituFile,
+    activateGisSessions,
+    bumpActivateGis,
     postgisPasswordRef: POSTGIS_PASSWORD_REF,
     sseClients,
     sseStateHash,
@@ -445,12 +493,15 @@ export function apply(ctx: Context, config: Config): void {
     route(null, '/webgis/arrow-rid', handleArrowRid),
     route('POST', '/webgis/layer-action', handleLayerAction),
     route('POST', '/webgis/import', handleImport),
+    route('POST', '/webgis/load-local', handleLoadLocal),
     route(null, '/webgis/export', handleExport),
     route('POST', '/webgis/export-image', handleExportImage),
     route('POST', '/webgis/basemap-extract', handleBasemapExtract),
     route('GET', '/webgis/attachment', handleAttachment),
     route('GET', '/webgis/vision-config', handleVisionConfigGet),
     route('POST', '/webgis/vision-config', handleVisionConfigPost),
+    route('GET', '/webgis/amap-config', handleAmapConfigGet),
+    route('POST', '/webgis/amap-config', handleAmapConfigPost),
     route('GET', '/webgis/tianditu-config', handleTiandituConfigGet),
     route('POST', '/webgis/tianditu-config', handleTiandituConfigPost),
     route('GET', '/webgis/postgis-config', handlePostgisConfigGet),
@@ -531,7 +582,7 @@ export function apply(ctx: Context, config: Config): void {
       legend: { type: 'boolean', description: '是否带图例，缺省 true' },
       north: { type: 'boolean', description: '是否带指北针，缺省 true' },
       scale: { type: 'boolean', description: '是否带比例尺，缺省 true' },
-      note: { type: 'string', description: '底部注记/版权文字（缺省用 © OpenStreetMap）' },
+      note: { type: 'string', description: '底部注记/版权文字（缺省用 © 高德地图）' },
       extent: { type: 'string', description: "'view'=当前视野（缺省）；'all'=覆盖全部所选图层范围" },
     },
     output: {
@@ -864,6 +915,18 @@ export function apply(ctx: Context, config: Config): void {
   // ---- PostgreSQL/PostGIS 工具：库结构读取 + 只读查询 → 图层（source: 'postgis'） ----
   registerDbTools(ctx, stateFor, db)
 
-  // ---- DuckDB 本地 CSV 工具：大文件建表 → 上图（source: 'csv'），小文件常规加载 ----
-  registerDuckDbTools(ctx, stateFor, { duckdb: config.duckdb })
+  // ---- DuckDB 本地 CSV / Excel 工具：大文件建表 → 上图（source: 'csv'），小文件与无坐标表自动空间化 ----
+  registerDuckDbTools(ctx, stateFor, {
+    duckdb: config.duckdb,
+    getAmapKey: () => effectiveAmap().key,
+    onLayerPushed: bumpActivateGis,
+  })
+
+  // ---- GIS小助手 (GIS-Assistant) Skill + 文件预检/批量地理编码工具 ----
+  registerGisAssistantTools(ctx, {
+    stateFor,
+    getAmapKey: () => effectiveAmap().key,
+    bumpActivateGis,
+  })
+  registerGisAssistantSkill(ctx)
 }

@@ -359,7 +359,7 @@ export function LayerPanel(props: {
             <input
               ref={fileRef}
               type="file"
-              accept=".shp,.zip,.csv,.geojson,.json"
+              accept=".xlsx,.xls,.shp,.zip,.csv,.geojson,.json"
               hidden
               onChange={(e) => void onFileChange(e)}
             />

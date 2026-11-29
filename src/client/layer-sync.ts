@@ -16,7 +16,8 @@ import type { ExportPrefill } from './ExportMapDialog.js'
 import type { WebgisT } from './webgis-i18n.js'
 import { ensure } from './chunk-loader.js'
 import { sessionUrl } from './sessionUrl.js'
-import { BASE_MAPS, baseMapAction, CARTO_LIGHT_TILES, type BaseMapDef } from '../basemaps.js'
+import { BASE_MAPS, baseMapAction, AMAP_VEC_TILES, type BaseMapDef } from '../basemaps.js'
+import { transformGeoJsonCoords, wgs84ToGcj02 } from '../crs-gcj02.js'
 import type { OverlayService } from '../webgis-services.js'
 import { BasemapSwitcher } from './BasemapSwitcher.js'
 import { hexbinFC } from './hex-bins.js'
@@ -56,6 +57,8 @@ export interface LayerSyncHost {
   loadDataset: (map: MapLibreMap, fit?: boolean) => Promise<void>
   /** 最近一轮图层摘要（重建时整轮 force 同步用）。 */
   lastLayersRef: MutableRefObject<LayerSummary[]>
+  /** 当前底图是否为 GCJ-02（高德火星坐标）：为 true 时渲染侧把 WGS-84 缓存动态转为 GCJ-02，底图切换即实时重对齐。 */
+  isGcj02Ref?: MutableRefObject<boolean>
 }
 
 export interface LayerSync {
@@ -67,7 +70,12 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
   const {
     gisSeen, dataCache, renderCache, clusterLayerIds, styleRebuildPending, datasetSeen,
     overlaysRef, deckRef, mapRef, sessionRef, ensureDeck, restoreMeasure, loadDataset, lastLayersRef,
+    isGcj02Ref,
   } = host
+
+      /** 将缓存中的纯净 WGS-84 GeoJSON 转换为当前底图显示坐标系（GCJ-02 底图自动偏移对齐，WGS-84 底图零拷贝直返）。 */
+      const toDisplayGeoJson = (fc: FeatureCollection): FeatureCollection =>
+        isGcj02Ref?.current ? transformGeoJsonCoords(fc, wgs84ToGcj02) : fc
 
       /** 上一次施加的顺序签名（图层 id 序列 + 摘要顺序）。相同则跳过 moveLayer。 */
       let layerOrderSig = ''
@@ -192,8 +200,11 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
             const modeChanged = force || (!!prev && prev.mode !== s.mode)
             const paramsChanged = force || (!!prev && prev.params !== (s.modeParams ? JSON.stringify(s.modeParams) : ''))
             const colorChanged = force || (!!prev && prev.color !== s.color)
-            // 样式（点位大小/描边/填充色）变更也要触发重建
-            const styleKey = JSON.stringify({ r: s.pointRadius, sw: s.pointStrokeWidth, fc: s.fillColor, th: s.thematic ?? null })
+            // 样式（点位大小/描边/填充色）及底图坐标系（WGS84 ↔ GCJ02 互切）变更也要触发重建
+            const styleKey = JSON.stringify({
+              r: s.pointRadius, sw: s.pointStrokeWidth, fc: s.fillColor, th: s.thematic ?? null,
+              gcj: isGcj02Ref?.current ? 1 : 0,
+            })
             const styleChanged = force || (!!prev && prev.style !== styleKey)
             const style: RenderStyle = { color: s.color, pointRadius: s.pointRadius, pointStrokeWidth: s.pointStrokeWidth, fillColor: s.fillColor, thematic: s.thematic }
             // >10 万点图层走「deck 原始数据」路径（host renderer=deck；mode 为原始点时适用，plane/hex 仍走 maplibre）。
@@ -257,6 +268,7 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
                   dataCache.current[s.id] = geojson as FeatureCollection
                 }
               }
+              const displayFc = geojson ? toDisplayGeoJson(geojson) : null
               // 结构/选项变更（含 cluster 开关 / 展示方式 / 出图参数）→ 整组重建（maplibre 层或 deck 出图层）
               if (isDeckMode) {
                 // deck 出图：切形态前清掉同 id 的 raw（arrow/geojson）状态，防止 syncRawTiers 把 raw 层画回 deck 出图之上
@@ -272,7 +284,7 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
                 deckRef.current?.upsertOut({
                   id: s.id,
                   mode: mode as DeckChartMode,
-                  geojson: geojson as FeatureCollection,
+                  geojson: displayFc as FeatureCollection,
                   bbox: s.bbox,
                   color: s.fillColor ?? s.color,
                   visible: s.visible,
@@ -293,14 +305,14 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
                 clusterLayerIds.current.delete(RID(s.id, 'cluster'))
                 // 仅当该 id 已有 raw 注册表且本轮只是样式/可见性变化时才用缓存重建；
                 // 否则一律 upsert（新增/换数据时旧形态没有 raw 表，rebuild 会空转 → 新层不显示）。
-                if (deckRef.current?.hasRaw(s.id) && !dataChanged) {
+                if (deckRef.current?.hasRaw(s.id) && !dataChanged && !styleChanged) {
                   deckRef.current.rebuildRaw(s)
                 } else {
-                  await deckRef.current?.upsertRaw(s, geojson)
+                  await deckRef.current?.upsertRaw(s, displayFc)
                 }
               } else {
                 // maplibre 渲染：清掉 deck 出图层残留后重建 source + layers
-                if (!geojson) continue // 非 Arrow 路径下 geojson 必然已取到（上面 useArrow=false 分支）
+                if (!displayFc) continue // 非 Arrow 路径下 geojson 必然已取到（上面 useArrow=false 分支）
                 deckRef.current?.removeOut(s.id)
                 for (const suffix of ALL_RENDER_SUFFIXES) {
                   const r = RID(s.id, suffix)
@@ -311,13 +323,13 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
                 clusterLayerIds.current.delete(RID(s.id, 'cluster'))
                 if (mode === 'points') {
                   if (clustered) {
-                    map.addSource(SRC(s.id), { type: 'geojson', data: geojson, cluster: true, clusterRadius: 50, clusterMaxZoom: 16 })
+                    map.addSource(SRC(s.id), { type: 'geojson', data: displayFc, cluster: true, clusterRadius: 50, clusterMaxZoom: 16 })
                     map.addLayer(makeClusterLayer(RID(s.id, 'cluster'), SRC(s.id), s.color))
                     map.addLayer(makeClusterCountLayer(RID(s.id, 'cluster-count'), SRC(s.id)))
                     clusterLayerIds.current.add(RID(s.id, 'cluster'))
                     map.addLayer(makeRenderLayer(RID(s.id, 'circle'), SRC(s.id), 'circle', style, ['!', ['has', 'point_count']]))
                   } else {
-                    map.addSource(SRC(s.id), { type: 'geojson', data: geojson })
+                    map.addSource(SRC(s.id), { type: 'geojson', data: displayFc })
                     for (const kind of kinds) {
                       map.addLayer(makeRenderLayer(RID(s.id, kind), SRC(s.id), kind, style))
                     }
@@ -334,13 +346,13 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
                   }
                 } else if (mode === 'plane') {
                   // 平面热力图：maplibre 原生 heatmap 层（GPU 平滑热色，缩放零重算、流畅）
-                  map.addSource(SRC(s.id), { type: 'geojson', data: geojson })
-                  map.addLayer(makeHeatLayer(RID(s.id, 'heat'), SRC(s.id), maxDensityOf(geojson)))
+                  map.addSource(SRC(s.id), { type: 'geojson', data: displayFc })
+                  map.addLayer(makeHeatLayer(RID(s.id, 'heat'), SRC(s.id), maxDensityOf(displayFc)))
                   // 立即套用可见性：新层默认可见，若图层处于隐藏态需同步（后续可见性块可能不触发）
                   map.setLayoutProperty(RID(s.id, 'heat'), 'visibility', s.visible ? 'visible' : 'none')
                 } else {
                   // 蜂窝热力图：客户端把点归并成六边形（hexbinFC），fill-extrusion 柱渲染
-                  const hex = hexbinFC(geojson)
+                  const hex = hexbinFC(displayFc)
                   map.addSource(SRC_HEX(s.id), { type: 'geojson', data: hex })
                   map.addLayer(makeHexLayer(RID(s.id, 'hex'), SRC_HEX(s.id), maxDensityOf(hex), hexHeightFor(s.bbox)))
                   map.setLayoutProperty(RID(s.id, 'hex'), 'visibility', s.visible ? 'visible' : 'none')
@@ -348,8 +360,13 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
               }
               if (!prev && !force) {
                 // 首次出现 fit 到图层范围：Arrow 图层没有 geojson，用摘要 bbox。
-                if (geojson) await fitToGeoJSON(map, geojson)
-                else if (s.bbox) map.fitBounds(s.bbox, { padding: 60, maxZoom: 16 })
+                if (displayFc) await fitToGeoJSON(map, displayFc)
+                else if (s.bbox) {
+                  const [w, so, e, n] = s.bbox
+                  const sw = isGcj02Ref?.current ? wgs84ToGcj02(w, so) : [w, so] as [number, number]
+                  const ne = isGcj02Ref?.current ? wgs84ToGcj02(e, n) : [e, n] as [number, number]
+                  map.fitBounds([sw, ne], { padding: 60, maxZoom: 16 })
+                }
               }
             }
             if (isDeckMode) {
@@ -357,10 +374,11 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
               // spec 从当前摘要 + dataCache 重建（与上次 upsert 内容等价，只有变化才重建）。
               const ex = deckRef.current?.outVisibleOf(s.id)
               if (ex !== undefined && ex !== s.visible) {
+                const rawCached = dataCache.current[s.id] as FeatureCollection
                 deckRef.current?.upsertOut({
                   id: s.id,
                   mode: mode as DeckChartMode,
-                  geojson: dataCache.current[s.id] as FeatureCollection,
+                  geojson: rawCached ? toDisplayGeoJson(rawCached) : rawCached,
                   bbox: s.bbox,
                   color: s.fillColor ?? s.color,
                   visible: s.visible,

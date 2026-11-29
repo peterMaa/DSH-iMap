@@ -186,8 +186,8 @@ export function extractBasemapFeatures(map: MapLibreMap, rawOpts?: ExtractOption
   if (vectorSources.length === 0) {
     return {
       ok: false,
-      message: '当前底图是光栅瓦片，没有可提取的矢量数据。请先切换到矢量底图'
-        + '（OpenFreeMap Liberty / Carto Positron / Carto Voyager / Carto Dark），再重新导出。',
+      message: '当前底图是光栅瓦片（如高德地图 / 天地图 / 卫星影像），没有可提取的矢量几何数据。请先在左下角底图切换器切换到矢量底图'
+        + '（OpenFreeMap Liberty），再重新导出。',
     }
   }
 

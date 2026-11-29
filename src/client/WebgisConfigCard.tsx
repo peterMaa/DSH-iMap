@@ -3,6 +3,7 @@ import { IconChevronDownOutlineMedium } from '@deepseek-ai/dsh-client-ui-primiti
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { VisionConfigSection } from './VisionConfigCard.js'
 import { PostgisConfigSection } from './PostgisConfigCard.js'
+import { AmapConfigSection } from './AmapConfigSection.js'
 import { TiandituConfigSection } from './TiandituConfigSection.js'
 import { OverlayServicesSection } from './OverlayServicesSection.js'
 import styles from './webgis.module.css'
@@ -98,9 +99,10 @@ export function WebgisConfigCard({ t }: PropsLocale<'webgis'>) {
             />
           </div>
           {error && <p className={styles.settingsFailed}>{error}</p>}
+          <AmapConfigSection t={t} />
+          <TiandituConfigSection t={t} />
           <VisionConfigSection t={t} />
           <PostgisConfigSection t={t} />
-          <TiandituConfigSection t={t} />
           <OverlayServicesSection t={t} />
           <div className={styles.settingsAbout}>
             <span>{t('settings.author', { name: 'Jason' })}</span>

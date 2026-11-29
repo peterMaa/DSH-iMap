@@ -11,6 +11,7 @@ import {
 import { TerraDrawMapLibreGLAdapter } from 'terra-draw-maplibre-gl-adapter'
 import { bezierSpline } from '@turf/bezier-spline'
 import type { Feature, FeatureCollection, LineString, Position } from 'geojson'
+import { gcj02ToWgs84, transformGeoJsonCoords } from '../crs-gcj02.js'
 import { sessionUrl } from './sessionUrl.js'
 import type { WebgisT } from './webgis-i18n.js'
 import styles from './webgis.module.css'
@@ -262,10 +263,12 @@ export function DrawToolbar({ mapRef, sessionId, t, onActiveChange, onDone }: {
     if (!draw) return
     const snapshot = draw.getSnapshot()
     if (snapshot.length === 0) return
-    const fc: FeatureCollection = {
+    const rawFc: FeatureCollection = {
       type: 'FeatureCollection',
       features: snapshot.map((f) => ({ type: 'Feature', properties: f.properties ?? {}, geometry: f.geometry })),
     }
+    const isGcj02 = (window as unknown as { __webgisBasemapCrs?: string }).__webgisBasemapCrs === 'GCJ02'
+    const fc = isGcj02 ? transformGeoJsonCoords(rawFc, gcj02ToWgs84) : rawFc
     const bytes = new TextEncoder().encode(JSON.stringify(fc))
     let binary = ''
     for (const b of bytes) binary += String.fromCharCode(b)

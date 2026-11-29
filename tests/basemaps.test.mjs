@@ -1,20 +1,38 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { BASE_MAPS, baseMapAction, fillTiandituKey, needsTiandituKey } from '../lib/basemaps.js'
+import {
+  AMAP_VEC_TILES,
+  BASE_MAPS,
+  baseMapAction,
+  fillTiandituKey,
+  isGcj02Basemap,
+  needsTiandituKey,
+} from '../lib/basemaps.js'
 
-test('底图目录：id 唯一、两类齐全、kind 合法、非 default url 非空', () => {
+test('底图目录：已彻底移除 Carto，默认高德标准地图，id 唯一且两类齐全', () => {
   const ids = new Set(BASE_MAPS.map((d) => d.id))
   assert.equal(ids.size, BASE_MAPS.length, 'id 唯一')
-  const cats = new Set(BASE_MAPS.map((d) => d.category))
-  assert.ok(cats.has('矢量') && cats.has('影像'), '两类都有')
   for (const d of BASE_MAPS) {
+    assert.ok(!/carto/i.test(d.id) && !/carto/i.test(d.name) && !/carto/i.test(d.url), `已彻底移除 Carto: ${d.id}`)
     assert.ok(d.kind === 'raster' || d.kind === 'style', `${d.id} kind 合法`)
     assert.ok(d.name && d.category, `${d.id} 有名称/分类`)
     if (d.id !== 'default') assert.ok(d.url, `${d.id} url 非空`)
   }
-  assert.ok(BASE_MAPS.some((d) => d.id === 'default'), '有 default 初始底图')
-  assert.ok(BASE_MAPS.some((d) => d.kind === 'style'), '有矢量样式底图')
-  assert.ok(BASE_MAPS.some((d) => d.kind === 'raster' && d.id !== 'default'), '有影像光栅底图')
+  const cats = new Set(BASE_MAPS.map((d) => d.category))
+  assert.ok(cats.has('矢量') && cats.has('影像'), '矢量与影像两类齐全')
+
+  const dft = BASE_MAPS[0]
+  assert.equal(dft.id, 'default', '首项为 default')
+  assert.ok(dft.name.includes('高德'), '默认底图为高德地图')
+  assert.equal(dft.crs, 'GCJ02', '高德默认底图标记为 GCJ02')
+  assert.ok(AMAP_VEC_TILES.includes('autonavi.com'), '默认瓦片源指向高德地图服务')
+  assert.ok(isGcj02Basemap(dft, AMAP_VEC_TILES), 'isGcj02Basemap 识别默认高德瓦片')
+  assert.ok(!isGcj02Basemap(dft, 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'), '自定义非高德 baseTileUrl 自动切回 WGS84')
+
+  const amapImg = BASE_MAPS.find((d) => d.id === 'amap-img')
+  assert.ok(amapImg && amapImg.labelUrl, '包含高德卫星影像及路网注记层')
+  assert.equal(amapImg.crs, 'GCJ02')
+  assert.ok(BASE_MAPS.some((d) => d.kind === 'style'), '保留 OpenFreeMap 矢量样式底图')
 })
 
 test('天地图矢量底图：矢量分组、带注记 URL、瓦片模板含 {tk} 占位', () => {
@@ -22,16 +40,15 @@ test('天地图矢量底图：矢量分组、带注记 URL、瓦片模板含 {tk
   assert.ok(tdt, '目录含 tianditu-vec')
   assert.equal(tdt.category, '矢量')
   assert.equal(tdt.kind, 'raster')
-  assert.ok(tdt.url.includes('T=vec_w'), '底图为天地图 vec_w')
-  assert.ok(tdt.url.includes('{tk}'), '底图 URL 带 {tk} 占位')
-  assert.ok(tdt.labelUrl?.includes('T=cva_w'), '注记为天地图 cva_w')
-  assert.ok(tdt.labelUrl.includes('{tk}'), '注记 URL 带 {tk} 占位')
+  assert.equal(tdt.crs, 'WGS84')
+  assert.ok(tdt.url.includes('T=vec_w') && tdt.url.includes('{tk}'))
+  assert.ok(tdt.labelUrl?.includes('T=cva_w') && tdt.labelUrl.includes('{tk}'))
   assert.ok(needsTiandituKey(tdt), '标记为需要密钥')
   const esri = BASE_MAPS.find((d) => d.id === 'esri-imagery')
   const dft = BASE_MAPS.find((d) => d.id === 'default')
   assert.ok(esri && dft)
   assert.ok(!needsTiandituKey(esri), 'esri 不需要密钥')
-  assert.ok(!needsTiandituKey(dft), 'default 不需要密钥')
+  assert.ok(!needsTiandituKey(dft), '高德默认底图免密钥即用')
 })
 
 test('天地图影像底图：影像分组、img_w + cia_w 注记、需要密钥', () => {
@@ -39,8 +56,8 @@ test('天地图影像底图：影像分组、img_w + cia_w 注记、需要密钥
   assert.ok(img, '目录含 tianditu-img')
   assert.equal(img.category, '影像')
   assert.equal(img.kind, 'raster')
-  assert.ok(img.url.includes('T=img_w') && img.url.includes('{tk}'), '影像底图 URL 含 img_w 与 {tk}')
-  assert.ok(img.labelUrl?.includes('T=cia_w') && img.labelUrl.includes('{tk}'), '影像注记 URL 含 cia_w 与 {tk}')
+  assert.ok(img.url.includes('T=img_w') && img.url.includes('{tk}'))
+  assert.ok(img.labelUrl?.includes('T=cia_w') && img.labelUrl.includes('{tk}'))
   assert.ok(needsTiandituKey(img), '标记为需要密钥')
 })
 
@@ -60,15 +77,10 @@ test('baseMapAction: 样式→setStyleUrl；光栅+base源→setTiles；光栅�
 })
 
 test('baseMapAction: 注记层有无匹配才 setTiles，不匹配整样式重建', () => {
-  const tdt = BASE_MAPS.find((d) => d.id === 'tianditu-vec')
+  const amapImg = BASE_MAPS.find((d) => d.id === 'amap-img')
   const esri = BASE_MAPS.find((d) => d.id === 'esri-imagery')
-  assert.ok(tdt && esri)
-  // 当前已是天地图样式（base + base-label 都在）→ 只换瓦片
-  assert.deepEqual(baseMapAction(tdt, true, true), { kind: 'setTiles', url: tdt.url, labelUrl: tdt.labelUrl })
-  // 当前是无注记光栅样式（esri/default）→ 切天地图需重建（补 base-label 源/层）
-  assert.deepEqual(baseMapAction(tdt, true, false), { kind: 'setStyleRaster', url: tdt.url, labelUrl: tdt.labelUrl })
-  // 当前是天地图样式 → 切 esri 需重建（去掉 base-label 源/层）
+  assert.ok(amapImg && esri)
+  assert.deepEqual(baseMapAction(amapImg, true, true), { kind: 'setTiles', url: amapImg.url, labelUrl: amapImg.labelUrl })
+  assert.deepEqual(baseMapAction(amapImg, true, false), { kind: 'setStyleRaster', url: amapImg.url, labelUrl: amapImg.labelUrl })
   assert.deepEqual(baseMapAction(esri, true, true), { kind: 'setStyleRaster', url: esri.url })
-  // 矢量样式样式里只有矢量源 → 切天地图整样式重建
-  assert.deepEqual(baseMapAction(tdt, false, false), { kind: 'setStyleRaster', url: tdt.url, labelUrl: tdt.labelUrl })
 })

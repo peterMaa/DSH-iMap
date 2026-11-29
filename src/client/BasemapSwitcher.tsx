@@ -27,13 +27,15 @@ export function BasemapSwitcher({ baseMap, onSwitch, tiandituKey = '', tiandituS
   const enabledImagery = tiandituServices?.imagery ?? true
   /** 分组头：category 是数据键，展示走词典。 */
   const groupLabel = (g: string): string => (g === '矢量' ? t('basemap.groupVector') : t('basemap.groupImagery'))
-  /** 底图名：少数中文名映射到词典，其余原样。 */
+  /** 底图名：中文条目映射到词典，其余原样。 */
   const baseName = (d: BaseMapDef): string => (
     d.id === 'default' ? t('basemap.default')
-      : d.id === 'esri-imagery' ? t('basemap.esriImagery')
-        : d.id === 'tianditu-vec' ? t('basemap.tiandituVec')
-          : d.id === 'tianditu-img' ? t('basemap.tiandituImg')
-            : d.name
+      : d.id === 'amap-light' ? t('basemap.amapLight')
+        : d.id === 'amap-img' ? t('basemap.amapImg')
+          : d.id === 'esri-imagery' ? t('basemap.esriImagery')
+            : d.id === 'tianditu-vec' ? t('basemap.tiandituVec')
+              : d.id === 'tianditu-img' ? t('basemap.tiandituImg')
+                : d.name
   )
   /** 设置页取消勾选的天地图服务不出现在切换器中。 */
   const serviceEnabled = (d: BaseMapDef): boolean => (

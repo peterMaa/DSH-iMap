@@ -9,7 +9,8 @@ import type { WebgisT } from './webgis-i18n.js'
 import { ensure } from './chunk-loader.js'
 import { sessionUrl } from './sessionUrl.js'
 import { postJsonReportingFailure } from './post-json.js'
-import { BASE_MAPS, baseMapAction, CARTO_LIGHT_TILES, type BaseMapDef } from '../basemaps.js'
+import { AMAP_VEC_TILES, BASE_MAPS, baseMapAction, isGcj02Basemap, type BaseMapDef } from '../basemaps.js'
+import { gcj02ToWgs84, transformGeoJsonCoords, wgs84ToGcj02 } from '../crs-gcj02.js'
 import type { OverlayService } from '../webgis-services.js'
 import { BasemapSwitcher } from './BasemapSwitcher.js'
 import { hexbinFC } from './hex-bins.js'
@@ -22,7 +23,7 @@ import { formatArea, formatDistance, haversineM, pathMeters, polygonAreaM2, ring
 // 自本文件拆分出的模块级 helper（样式/高亮/浮窗/点击链路/渲染规格）
 import { EMPTY_COLLECTION, applyBaseMap, baseStyle, fmtCoord, ensureDataLayers, ensureMeasureLayers, syncOverlays } from './map-style.js'
 import { useMapMeasure } from './use-map-measure.js'
-import { createLayerSync } from './layer-sync.js'
+import { createLayerSync, type LayerSync } from './layer-sync.js'
 import { SEL_SRC, ensureSelLayers, clearMapSelection, setMapSelection, isSelectionLayerId } from './map-highlight.js'
 import { extractBasemapFeatures } from './basemap-extract.js'
 import type { BasemapExportParams } from '../session-state.js'
@@ -217,6 +218,9 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
   const [baseMap, setBaseMap] = useState<BaseMapDef>(() => BASE_MAPS.find((d) => d.id === 'default') ?? BASE_MAPS[0]!)
   const baseMapRef = useRef(baseMap)
   baseMapRef.current = baseMap
+  /** 当前底图是否处于 GCJ-02 坐标系（高德系列为 true；天地图/OpenFreeMap/Esri 为 false）。 */
+  const isGcj02Ref = useRef<boolean>(isGcj02Basemap(baseMap))
+  const layerSyncRef = useRef<LayerSync | null>(null)
   /** 最新 /webgis/state 的图层摘要与 baseTileUrl（样式重建 / 底图切换用）。 */
   const lastLayersRef = useRef<LayerSummary[]>([])
   const stBaseTileUrlRef = useRef('')
@@ -280,9 +284,9 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
     maplibregl.setWorkerUrl('/webgis/maplibre-gl-csp-worker.js')
     const map = new maplibregl.Map({
       container,
-      style: baseStyle([CARTO_LIGHT_TILES]),
-      center: [104, 35],
-      zoom: 3,
+      style: baseStyle([AMAP_VEC_TILES]),
+      center: wgs84ToGcj02(104, 35),
+      zoom: 3.5,
       attributionControl: false,
       // 必须保留绘制缓冲区：否则浏览器合成后清空 WebGL buffer，
       // getCanvas().toDataURL() 截图是空白（点击截图就只剩合成上去的图钉）。
@@ -290,14 +294,14 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
     })
     mapRef.current = map
     ;(window as unknown as Record<string, unknown>).__webgisMap = map
+    ;(window as unknown as Record<string, unknown>).__webgisBasemapCrs = isGcj02Ref.current ? 'GCJ02' : 'WGS84'
     map.addControl(new maplibregl.NavigationControl(), 'top-left')
-    // deck.gl 出图 overlay 不再建图时 eager 构造：首个「需 deck 渲染」的图层出现时才经 ensureDeckForMap
-    // 懒拉 deck.js chunk → 建 controller → setMap → ensureOverlay（interleaved 需 map load 后 WebGL painter
-    // 就绪；ensureDeckForMap 内对 map.loaded() 与 'load' once 已做兼容，首个 deck 层晚于 load 出现时即时建）。
-    // 底部状态条：当前缩放 + 视窗范围。地图就绪/每次平移缩放结束后刷一次（低频，无每帧开销）。
+    // 底部状态条：当前缩放 + 视窗范围（统一还原为标准 WGS-84 经纬度展示）。
     const syncViewInfo = (): void => {
       const b = map.getBounds()
-      setViewInfo({ zoom: map.getZoom(), w: b.getWest(), s: b.getSouth(), e: b.getEast(), n: b.getNorth() })
+      const [w, s] = isGcj02Ref.current ? gcj02ToWgs84(b.getWest(), b.getSouth()) : [b.getWest(), b.getSouth()]
+      const [e, n] = isGcj02Ref.current ? gcj02ToWgs84(b.getEast(), b.getNorth()) : [b.getEast(), b.getNorth()]
+      setViewInfo({ zoom: map.getZoom(), w, s, e, n })
     }
     map.on('load', () => {
       map.resize()
@@ -367,6 +371,7 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
 
       const lng = e.lngLat.lng
       const lat = e.lngLat.lat
+      const [wgsLng, wgsLat] = isGcj02Ref.current ? gcj02ToWgs84(lng, lat) : [lng, lat]
       // deck 原始数据图层（>10 万 arrow / 大 geojson 点层）：maplibre queryRenderedFeatures 查不到 deck 层，
       // 用 controller.pickObject（proxy overlay.pickObject）同步判中；命中则按坐标查 host duck 表属性
       // （arrow 只传坐标，属性点击时才查）。缺 overlay/异常已由 controller 内拦截为日志并返回 null。
@@ -545,7 +550,7 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
                 properties: d.attrs,
               }
               popup.setDOMContent(buildPopupContent(feat, tRef.current, reposition))
-              recordPick(map, lng, lat, [feat], undefined, sessionRef.current)
+              recordPick(map, wgsLng, wgsLat, [feat], undefined, sessionRef.current, true, [lng, lat])
             })
             .catch((err) => {
               console.warn('[MapView] 行号属性查询失败', lightId, err)
@@ -557,7 +562,7 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
         // 普通（未瘦身）图层：同样高亮被点几何——点要素画圆点、线/面画描边（此前只有瘦身层才高亮，
         // 导致「点的点选完全看不出高亮」）。
         setMapSelection(map, topGeometry)
-        recordPick(map, lng, lat, payloads, undefined, sessionRef.current)
+        recordPick(map, wgsLng, wgsLat, payloads, undefined, sessionRef.current, true, [lng, lat])
         return
       }
 
@@ -568,7 +573,7 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
       } else {
         markerRef.current = new maplibregl.Marker({ color: '#ef4444' }).setLngLat([lng, lat]).addTo(map)
       }
-      recordPick(map, lng, lat, [], undefined, sessionRef.current)
+      recordPick(map, wgsLng, wgsLat, [], undefined, sessionRef.current, true, [lng, lat])
     })
 
     // 右键：测距中 = 丢弃本次测量；否则清除图钉/关闭属性浮窗并通知 host 清掉最近一次 pick。
@@ -629,12 +634,13 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
     const loadDataset = async (map: MapLibreMap, fit = true): Promise<void> => {
       const res = await fetch(sessionUrl(sessionRef.current, '/webgis/dataset'), { cache: 'no-store' })
       if (!res.ok) throw new Error('dataset fetch failed')
-      const geojson = await res.json()
-      // 缓存进 dataCache：dataset 切 plane/hex 时走普通点图层路径，若无缓存且 rev 未变会直接 continue 跳过渲染
+      const geojson = (await res.json()) as FeatureCollection
+      // 缓存进 dataCache（始终存纯净 WGS-84）：dataset 切底图或切 plane/hex 时按当前 CRS 动态投影
       dataCache.current.dataset = geojson
+      const displayed = isGcj02Ref.current ? transformGeoJsonCoords(geojson, wgs84ToGcj02) : geojson
       const source = map.getSource('data') as GeoJSONSource | undefined
-      if (source) source.setData(geojson)
-      if (fit) fitToGeoJSON(map, geojson)
+      if (source) source.setData(displayed)
+      if (fit) fitToGeoJSON(map, displayed)
     }
 
 
@@ -658,7 +664,9 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
       restoreMeasure: () => measure.restoreIfActive(),
       loadDataset,
       lastLayersRef,
+      isGcj02Ref,
     })
+    layerSyncRef.current = layerSync
     const syncLayers = async (map: MapLibreMap, summaries: LayerSummary[], force = false): Promise<void> => {
       await layerSync.syncLayers(map, summaries, force)
     }
@@ -793,17 +801,15 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
         if (st.navigate && st.navigate.id !== lastNavigateId.current) {
           lastNavigateId.current = st.navigate.id
           const zoom = st.navigate.zoom ?? Math.max(map.getZoom(), 5)
-          map.flyTo({ center: [st.navigate.lng, st.navigate.lat], zoom, duration: 1200 })
+          const [navLng, navLat] = isGcj02Ref.current
+            ? wgs84ToGcj02(st.navigate.lng, st.navigate.lat)
+            : [st.navigate.lng, st.navigate.lat]
+          map.flyTo({ center: [navLng, navLat], zoom, duration: 1200 })
         }
 
-        // host 请求「捕获当前视图」（用户没点击、直接问"这里是什么地方/图上有什么"）：截当前地图，
-        // 提取中心要素 + 关联 captureSeq 上报，供等待中的 webgis_get_pick 消费。
-        // ⚠️ 这里**不落图钉、不画红点**：本次没有"用户指定的位置"，红点只会让模型把画面中心
-        // 当成关注点（实测它还会去比对两个来源不同的红点、量形状和质心，纯属干扰）。
-        // 红点只属于一种情形：用户手动点击底图。
+        // host 请求「捕获当前视图」
         if (st.capture && st.capture.seq !== lastCaptureSeq.current) {
           lastCaptureSeq.current = st.capture.seq
-          // 若上一条 navigate 的飞行还没落定，先等地图 idle，避免截到飞行中间帧（中心坐标偏）。
           if (map.isMoving()) {
             await new Promise<void>((resolve) => {
               const timer = setTimeout(resolve, 3000)
@@ -813,13 +819,12 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
           const center = map.getCenter()
           const lng = center.lng
           const lat = center.lat
+          const [wgsLng, wgsLat] = isGcj02Ref.current ? gcj02ToWgs84(lng, lat) : [lng, lat]
           closePopup()
-          // 清掉上一次点击留下的图钉：本次捕获没有关注点，留着会让屏幕上的红点与
-          // 上报的坐标（画面中心）对不上。
           markerRef.current?.remove()
           markerRef.current = null
           const features = queryFeatures(map, map.project(center))
-          recordPick(map, lng, lat, features, st.capture.seq, sessionRef.current, false)
+          recordPick(map, wgsLng, wgsLat, features, st.capture.seq, sessionRef.current, false, [lng, lat])
         }
       } catch {
         // 网络/解析错误忽略，下一轮重试
@@ -871,9 +876,29 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
           tiandituKey={tiandituKey}
           tiandituServices={tiandituServices}
           onSwitch={async (def) => {
-            setBaseMap(def)
             const map = mapRef.current
-            if (map) await applyBaseMap(map, def, [stBaseTileUrlRef.current], stTiandituKeyRef.current)
+            const prevGcj = isGcj02Ref.current
+            const nextGcj = isGcj02Basemap(def, stBaseTileUrlRef.current)
+            isGcj02Ref.current = nextGcj
+            ;(window as unknown as Record<string, unknown>).__webgisBasemapCrs = nextGcj ? 'GCJ02' : 'WGS84'
+            setBaseMap(def)
+            if (map) {
+              // 跨坐标系切换底图（如高德 GCJ-02 ↔ 天地图/OpenFreeMap WGS-84）时，同步补偿相机中心与已缓存图层，保证画面地物严丝合缝！
+              if (prevGcj !== nextGcj) {
+                const c = map.getCenter()
+                const [ncLng, ncLat] = nextGcj ? wgs84ToGcj02(c.lng, c.lat) : gcj02ToWgs84(c.lng, c.lat)
+                map.jumpTo({ center: [ncLng, ncLat] })
+              }
+              await applyBaseMap(map, def, [stBaseTileUrlRef.current || AMAP_VEC_TILES], stTiandituKeyRef.current)
+              if (prevGcj !== nextGcj) {
+                const dsFc = dataCache.current.dataset
+                const dataSrc = map.getSource('data') as GeoJSONSource | undefined
+                if (dsFc && dataSrc) {
+                  dataSrc.setData(nextGcj ? transformGeoJsonCoords(dsFc, wgs84ToGcj02) : dsFc)
+                }
+                await layerSyncRef.current?.syncLayers(map, lastLayersRef.current, false)
+              }
+            }
           }}
           t={t}
         />

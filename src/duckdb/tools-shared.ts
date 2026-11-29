@@ -95,6 +95,10 @@ export interface DuckToolsState {
 export interface DuckDbToolsOptions {
   duckdb?: DuckDbOptions
   engine?: DuckDbEngine
+  /** 获取当前生效的高德开放平台 Web 服务 Key（供 Excel/CSV 无坐标表格自动地理编码）。 */
+  getAmapKey?: () => string
+  /** 图层生成后通知客户端自动展开左侧 GIS 窗口。 */
+  onLayerPushed?: (sessionId?: string) => void
 }
 
 /** CSV 来源图层默认颜色（绿色；区别于 postgis 橙 / gis-result 蓝）。 */
@@ -151,10 +155,16 @@ export interface DuckToolDeps {
   ctx: Context
   engine: DuckDbEngine
   sess: SessionResolver
+  getAmapKey?: () => string
+  onLayerPushed?: (sessionId?: string) => void
 }
 
 /** 构造会话解析器（结果是 source=csv 的新图层，id 前缀 csv_<n>）。 */
-export function makeSessionResolver(engine: DuckDbEngine, stateFor: (sessionId: string | undefined) => DuckToolsState): SessionResolver {
+export function makeSessionResolver(
+  engine: DuckDbEngine,
+  stateFor: (sessionId: string | undefined) => DuckToolsState,
+  onLayerPushed?: (sessionId?: string) => void,
+): SessionResolver {
   return (exec) => {
     const st = stateFor(exec.agent?.id)
     const layers = (): GisLayer[] => st.layers
@@ -186,6 +196,7 @@ export function makeSessionResolver(engine: DuckDbEngine, stateFor: (sessionId: 
         fullBbox,
       })
       st.layers = [...layers(), layer]
+      onLayerPushed?.(exec.agent?.id)
       return {
         ok: true,
         layerId: id,

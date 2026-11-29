@@ -10,24 +10,28 @@ import type { FeatureCollection } from 'geojson'
 import { loadDataset, resolveSourceLocal } from '../../dataset-load.js'
 import { fetchData } from '../../http-fetch.js'
 import { ingestBigGeojson, loadCsvSourceData, loadVectorSourceData, VECTOR_SOURCE_EXTS } from '../ingestion.js'
+import type { AutoGeometryMode } from '../../amap-geocode.js'
 import { text, type DuckToolDeps, type PushExtra } from '../tools-shared.js'
 
-export function registerLoadDatasetTool(ctx: Context, { engine, sess }: DuckToolDeps): void {
+export function registerLoadDatasetTool(ctx: Context, { engine, sess, getAmapKey }: DuckToolDeps): void {
   ctx.tools.register(defineTool({
     name: 'webgis_load_dataset',
-    description: '加载文件为新图层，保留已有图层。支持 GeoJSON、CSV、shapefile(.zip/.shp)、本地 GDB/GPKG/KML/TAB/MIF/DGN。'
-      + 'CSV 自动识别经纬度或 WKT/WKB 几何，支持本地 *.csv 通配合并；lonField/latField、geometryColumn 可指定列。'
-      + 'filter 定义 CSV 图层的等值筛选子集，后续筛选与统计均针对该子集。'
-      + 'limit 限制**上图预览**行数（正整数）：小文件取前 N 行（确定性），大文件随机抽样 N 行；'
-      + '超过 10 万行的图层地图改按缩放层级渲染完整数据，此时 limit 只影响属性预览，不影响地图上看到的量。'
-      + 'sourceCrs 指定 CSV/本地矢量源坐标系，转为 WGS84。GDB/GPKG 用 layer 选源图层；shp/tab 需同目录配套文件。'
-      + 'url 用绝对路径或公网 http(s) 地址；远程文件受 SSRF、32MB 与超时保护。无需自行转换文件。',
+    description: '加载文件为新图层，保留已有图层。支持 Excel(.xlsx)、CSV、GeoJSON、shapefile(.zip/.shp)、本地 GDB/GPKG/KML/TAB/MIF/DGN。'
+      + 'Excel 自动跳过合并大标题行并优选含空间列的工作表（或用 sheet 指定工作表名/序号）。'
+      + 'CSV/Excel 自动识别中英文经纬度（含 经度/纬度、lon/lat、GCJ-02/BD-09 自动纠偏）或 WKT/WKB 几何；'
+      + '**若无经纬度列但含「省/市/区县」或「详细地址」列，自动通过内置中国省市区县离线库 + 高德地理编码转点（Point）或行政区转面（Polygon）上图**（可用 geometryMode 强制指定 point 或 polygon）。'
+      + 'filter 定义 CSV 图层的等值筛选子集；limit 限制上图预览行数（正整数）。'
+      + 'sourceCrs 指定 CSV/本地矢量源坐标系，转为 WGS84。url 用绝对路径或公网 http(s) 地址。无需自行写脚本转换 Excel 文件。',
     parameters: {
       url: { type: 'string', required: true, description: '文件绝对路径或公网 http(s) URL；本地 CSV 支持 *.csv' },
+      sheet: { type: 'string', description: 'Excel (.xlsx) 工作表名称（缺省自动优选含空间字段的工作表）' },
       layer: { type: 'string', description: '本地多图层矢量源的图层名' },
-      lonField: { type: 'string', description: 'CSV 经度列，需与 latField 一起指定' },
-      latField: { type: 'string', description: 'CSV 纬度列，需与 lonField 一起指定' },
-      geometryColumn: { type: 'string', description: 'CSV 几何列，优先于坐标列' },
+      lonField: { type: 'string', description: 'CSV/Excel 经度列，需与 latField 一起指定' },
+      latField: { type: 'string', description: 'CSV/Excel 纬度列，需与 lonField 一起指定' },
+      geometryColumn: { type: 'string', description: 'CSV/Excel 几何列，优先于坐标列' },
+      geometryMode: { type: 'string', description: "无经纬度表格的空间化方式：'auto'（默认：纯政区汇总表自动转面，详细地址自动转点）| 'point' | 'polygon'" },
+      addressField: { type: 'string', description: '无经纬度表格显式指定的详细地址列名' },
+      regionField: { type: 'string', description: '无经纬度表格显式指定的省/市/区县列名' },
       sourceCrs: { type: 'string', description: 'CSV/本地矢量源 CRS，如 EPSG:3857' },
       filter: { type: 'json', description: 'CSV 初始等值筛选，如 {"city":"广州"}；多字段取交集，后续统计/渲染均限于该子集' },
       limit: { type: 'integer', description: 'CSV 上图预览行数上限（正整数）：小文件取前 N 行，大文件抽样 N 行；不截断后续可分析的全表数据' },
@@ -54,16 +58,24 @@ export function registerLoadDatasetTool(ctx: Context, { engine, sess }: DuckTool
         const remote = /^https?:\/\//i.test(source)
         const clean = remote ? new URL(source).pathname : source
         const ext = clean.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase() ?? ''
-        const csvOnly = [args.lonField, args.latField, args.geometryColumn, args.filter, args.limit].some(v => v !== undefined)
-        if (ext !== 'csv' && csvOnly) throw new Error('lonField/latField/geometryColumn/filter/limit 仅适用于 CSV')
+        const isTabular = ext === 'csv' || ext === 'xlsx' || ext === 'xls'
+        const csvOnly = [args.filter, args.limit].some(v => v !== undefined)
+        if (ext !== 'csv' && csvOnly) throw new Error('filter/limit 仅适用于 CSV')
+        if (!isTabular && [args.lonField, args.latField, args.geometryColumn, args.sheet, args.geometryMode, args.addressField, args.regionField].some(v => v !== undefined)) {
+          throw new Error('lonField/latField/geometryColumn/sheet/geometryMode/addressField/regionField 仅适用于 CSV 或 Excel')
+        }
         if (args.layer !== undefined && (remote || !VECTOR_SOURCE_EXTS.includes(ext))) throw new Error('layer 仅适用于本地多图层矢量源')
         if (args.sourceCrs !== undefined && ext !== 'csv' && (remote || !VECTOR_SOURCE_EXTS.includes(ext))) throw new Error('sourceCrs 仅适用于 CSV 或本地矢量源')
         let fc: FeatureCollection
         let extra: PushExtra = { source: 'dataset' }
         let note = ''
         let small = true
-        const name = clean.split(/[\\/]/).pop() || 'dataset'
-        if (ext === 'csv') {
+        let name = clean.split(/[\\/]/).pop() || 'dataset'
+        const geometryMode: AutoGeometryMode | undefined =
+          args.geometryMode === 'point' || args.geometryMode === 'polygon' || args.geometryMode === 'auto'
+            ? args.geometryMode
+            : undefined
+        if (ext === 'csv' && !args.addressField && !args.regionField && !geometryMode) {
           let path = resolveSourceLocal(source)
           if (remote) {
             const { buffer } = await fetchData(source, { maxBytes: 32 * 1024 * 1024 })
@@ -71,12 +83,36 @@ export function registerLoadDatasetTool(ctx: Context, { engine, sess }: DuckTool
             path = join(tempDir, 'source.csv')
             await writeFile(path, buffer)
           }
-          const csv = await loadCsvSourceData(engine, path, args)
-          ownedTable = csv.duckTable
-          fc = csv.geojson
-          extra = { ...extra, ...csv, cluster: !!csv.duckCoords && !csv.small && csv.totalCount <= DECK_FROM }
-          note = csv.note
-          small = csv.small
+          try {
+            const csv = await loadCsvSourceData(engine, path, args)
+            ownedTable = csv.duckTable
+            fc = csv.geojson
+            extra = { ...extra, ...csv, cluster: !!csv.duckCoords && !csv.small && csv.totalCount <= DECK_FROM }
+            note = csv.note
+            small = csv.small
+          } catch (csvErr) {
+            // 若 CSV 因缺少经纬度列失败且未设 filter/limit，尝试走省市区离线匹配 + 高德地理编码兜底
+            if (args.filter !== undefined || args.limit !== undefined || args.lonField || args.latField || args.geometryColumn) {
+              throw csvErr
+            }
+            const ds = await loadDataset(source, { amapKey: getAmapKey?.() ?? '' })
+            fc = normalizeFC(ds.geojson)
+            note = ds.note ?? ''
+          }
+        } else if (ext === 'xlsx' || ext === 'xls' || ext === 'csv') {
+          const ds = await loadDataset(source, {
+            amapKey: getAmapKey?.() ?? '',
+            sheet: typeof args.sheet === 'string' && args.sheet ? args.sheet : undefined,
+            lonField: typeof args.lonField === 'string' ? args.lonField : undefined,
+            latField: typeof args.latField === 'string' ? args.latField : undefined,
+            geometryColumn: typeof args.geometryColumn === 'string' ? args.geometryColumn : undefined,
+            geometryMode,
+            addressField: typeof args.addressField === 'string' ? args.addressField : undefined,
+            regionField: typeof args.regionField === 'string' ? args.regionField : undefined,
+          })
+          fc = normalizeFC(ds.geojson)
+          name = ds.name
+          note = ds.note ?? ''
         } else if (!remote && VECTOR_SOURCE_EXTS.includes(ext)) {
           try {
             const vec = await loadVectorSourceData(engine, resolveSourceLocal(source), { layer: args.layer, sourceCrs: args.sourceCrs })
