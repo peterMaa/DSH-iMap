@@ -170,7 +170,10 @@ export function layoutBoxes(
     out.title = { x: m, y: m, w: Math.max(0, w - 2 * m), h: titleH }
   }
 
-  const rowH = Math.max(18, Math.round((w + h) * 0.006))
+  // 图例行高必须跟随实际字号：绘制端字号是 outW * 0.018（4K 下约 69px），
+  // 旧公式 (w+h)*0.006 在 4K 下只有 36px，字比行高，相邻两行会叠字。
+  const legendFontPx = Math.max(10, Math.round(w * 0.018))
+  const rowH = Math.max(18, Math.round(legendFontPx * 1.6))
   const pad = Math.max(6, rowH * 0.5)
   const legendRows = opts.legend
     ? items.map((it) => ({ x: 0, y: 0, w: 0, h: rowH, fill: it.fill, stroke: it.stroke, kind: it.kind }))

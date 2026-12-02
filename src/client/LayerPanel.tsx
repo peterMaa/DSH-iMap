@@ -259,6 +259,20 @@ export function LayerPanel(props: {
     }
   }
 
+  /** 面板自定义尺寸（null = 自适应：宽度由 CSS 决定、高度随内容）。 */
+  const [size, setSize] = useState<{ w?: number; h?: number } | null>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  /** 最小宽度：保证折叠入口 + 5 个操作按钮不被挤压变形。 */
+  const PANEL_MIN_W = 310
+  /** 底部安全区：避免拉到底把左下角「测量 / 底图切换器」盖死。 */
+  const PANEL_BOTTOM_SAFE = 56
+
+  /** 拖动位置钳制在视口内（避免把面板拖出屏幕后找不回来）。 */
+  const clampPos = (x: number, y: number, w: number): { x: number; y: number } => ({
+    x: Math.max(0, Math.min(x, Math.max(0, window.innerWidth - w - 8))),
+    y: Math.max(0, Math.min(y, Math.max(0, window.innerHeight - 80))),
+  })
+
   // ---- 拖拽定位（面板标题与折叠图标共用）：指针按下记录起点，窗级移动更新位置 ----
   const startDrag = (e: ReactPointerEvent<HTMLElement>): void => {
     if (e.button !== 0) return
@@ -266,13 +280,14 @@ export function LayerPanel(props: {
     e.stopPropagation()
     didDrag.current = false
     const base = pos ?? PANEL_POS_DEFAULT
+    const w = size?.w ?? 272
     const sx = e.clientX
     const sy = e.clientY
     const onMove = (ev: PointerEvent): void => {
       const dx = ev.clientX - sx
       const dy = ev.clientY - sy
       if (Math.abs(dx) > 3 || Math.abs(dy) > 3) didDrag.current = true
-      setPos({ x: base.x + dx, y: base.y + dy })
+      setPos(clampPos(base.x + dx, base.y + dy, w))
     }
     const onUp = (): void => {
       window.removeEventListener('pointermove', onMove)
@@ -280,6 +295,51 @@ export function LayerPanel(props: {
     }
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
+  }
+
+  /**
+   * 调整面板大小：右边缘拉宽 / 下边缘拉高 / 右下角双向。
+   * 指针事件全部 stopPropagation + pointer capture，防止滑出面板带动底层地图平移；
+   * 宽度上限为地图可视宽的 70%，高度预留底部安全区。
+   */
+  const startResize = (axis: 'x' | 'y' | 'both') => (e: ReactPointerEvent<HTMLSpanElement>): void => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    const base = pos ?? PANEL_POS_DEFAULT
+    const startW = size?.w ?? panelRef.current?.offsetWidth ?? 272
+    const startH = size?.h ?? panelRef.current?.offsetHeight ?? 320
+    const sx = e.clientX
+    const sy = e.clientY
+    const onMove = (ev: PointerEvent): void => {
+      const maxW = Math.max(PANEL_MIN_W, Math.min(window.innerWidth * 0.7, window.innerWidth - base.x - 8))
+      const maxH = Math.max(140, window.innerHeight - base.y - PANEL_BOTTOM_SAFE)
+      setSize((prev) => {
+        const w = axis === 'y'
+          ? (prev?.w ?? startW)
+          : Math.round(Math.min(maxW, Math.max(PANEL_MIN_W, startW + ev.clientX - sx)))
+        const h = axis === 'x'
+          ? (prev?.h ?? startH)
+          : Math.round(Math.min(maxH, Math.max(140, startH + ev.clientY - sy)))
+        return { w, h }
+      })
+    }
+    const onUp = (): void => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
+  /** 双击边缘恢复自适应：右边缘只恢复宽度，下边缘只恢复高度。 */
+  const resetSize = (axis: 'x' | 'y' | 'both'): void => {
+    setSize((prev) => {
+      if (!prev) return prev
+      if (axis === 'x') return prev.h === undefined ? null : { h: prev.h }
+      if (axis === 'y') return prev.w === undefined ? null : { w: prev.w }
+      return null
+    })
   }
 
   /** 点击动作但拖动刚结束（拖动后的 click 不算点击）。 */
@@ -292,7 +352,7 @@ export function LayerPanel(props: {
   }
 
   // ---- 图层行右键菜单 ----
-  const openMenu = (e: ReactMouseEvent<HTMLDivElement>, layer: LayerSummary): void => {
+  const openMenu = (e: ReactMouseEvent<HTMLElement>, layer: LayerSummary): void => {
     e.preventDefault()
     e.stopPropagation()
     setMenu({ layer, x: e.clientX, y: e.clientY })
@@ -314,13 +374,15 @@ export function LayerPanel(props: {
     return (
       <button
         type="button"
-        className={styles.layerPanelIcon}
+        className={styles.layerPanelPill}
         style={{ left: (pos ?? PANEL_POS_DEFAULT).x, top: (pos ?? PANEL_POS_DEFAULT).y }}
         onPointerDown={startDrag}
         onClick={() => clickIfNotDragged(() => setOpen(true))}
         title={props.t('layer.panelIconTitle')}
       >
         <LayersIcon />
+        <span>{props.t('layer.panelToggle', { n: String(props.layers.length) })}</span>
+        <span className={styles.layerPanelPillArrow} aria-hidden="true">▸</span>
       </button>
     )
   }
@@ -331,19 +393,29 @@ export function LayerPanel(props: {
         className={styles.layerStack}
         style={{ left: (pos ?? PANEL_POS_DEFAULT).x, top: (pos ?? PANEL_POS_DEFAULT).y }}
       >
-        <div className={styles.layerPanel} onContextMenu={(e) => e.preventDefault()}>
+        <div
+          ref={panelRef}
+          className={styles.layerPanel}
+          onContextMenu={(e) => e.preventDefault()}
+          style={size?.w !== undefined || size?.h !== undefined
+            ? { ...(size?.w !== undefined ? { width: size.w } : {}), ...(size?.h !== undefined ? { height: size.h } : {}) }
+            : undefined}
+        >
           <div className={styles.layerPanelHead} onPointerDown={startDrag} title={props.t('layer.panelDragTitle')}>
             <button
               className={styles.layerPanelToggle}
               onClick={() => {
                 clickIfNotDragged(() => {
-                  setOpen(false)
+                  // 收起面板必须同时退出【创建】绘制态，否则地图点击仍被绘制工具拦截。
+                  props.onDrawingActive(false)
                   setDrawingOpen(false)
+                  setOpen(false)
                 })
               }}
               title={props.t('layer.collapseIconTitle')}
             >
-              {props.t('layer.panelToggle', { n: props.layers.length })}
+              <span className={styles.layerPanelToggleArrow} aria-hidden="true">▴</span>
+              <span>{props.t('layer.panelToggle', { n: String(props.layers.length) })}</span>
             </button>
             <div className={styles.layerPanelHeadActions}>
               {props.onExportMap && (
@@ -405,7 +477,6 @@ export function LayerPanel(props: {
               <div
                 key={l.id}
                 className={`${styles.layerRow}${dragId === l.id ? ` ${styles.layerRowDragging}` : ''}${dropIndex === displayIndex && dragId !== null ? ` ${styles.layerRowDropTarget}` : ''}`}
-                title={props.t('layer.rowMenuHint')}
                 onContextMenu={(e) => {
                   // 拖动过程中不弹右键菜单（避免与拖放冲突）
                   if (dragId) e.preventDefault()
@@ -458,9 +529,35 @@ export function LayerPanel(props: {
                     {' · '}{l.geometryTypes.join('/')}
                   </div>
                 </div>
+                <button
+                  type="button"
+                  className={styles.layerRowMore}
+                  title={props.t('layer.rowMore')}
+                  aria-label={props.t('layer.rowMore')}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => openMenu(e, l)}
+                >⋯</button>
               </div>
             ))}
           </div>
+          <span
+            className={`${styles.layerResizeHandle} ${styles.layerResizeRight}`}
+            title={props.t('layer.panelResizeTitle')}
+            onPointerDown={startResize('x')}
+            onDoubleClick={() => resetSize('x')}
+          />
+          <span
+            className={`${styles.layerResizeHandle} ${styles.layerResizeBottom}`}
+            title={props.t('layer.panelResizeTitle')}
+            onPointerDown={startResize('y')}
+            onDoubleClick={() => resetSize('y')}
+          />
+          <span
+            className={`${styles.layerResizeHandle} ${styles.layerResizeCorner}`}
+            title={props.t('layer.panelResizeTitle')}
+            onPointerDown={startResize('both')}
+            onDoubleClick={() => resetSize('both')}
+          />
         </div>
         {drawingOpen && (DrawToolbarComp ? (
           <DrawToolbarComp

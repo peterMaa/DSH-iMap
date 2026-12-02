@@ -21,6 +21,9 @@ interface ExportLayerSummary {
 
 type SizeMode = 'window' | '1920' | '4k'
 
+/** 正在进行的动作：预览 / 导出（下载）/ 发给 Agent。 */
+type BusyKind = 'preview' | 'export' | 'send' | null
+
 /** host 出图请求预填（webgis_export_map 参数；结构兼容 session ExportRequestParams）。 */
 export interface ExportPrefill {
   title?: string
@@ -51,7 +54,9 @@ function downloadCanvas(canvas: HTMLCanvasElement, filename: string): void {
 }
 
 /**
- * 出图弹窗：选择标题/图层/图例/指北针/比例尺/注记/范围/尺寸/2×，预览与导出 PNG。
+ * 出图弹窗：选择标题/图层/图例/指北针/比例尺/注记/范围/尺寸/2×，预览 / 导出 / 发给 Agent。
+ * 设置区按「图层」「版式与输出」两组折叠，折叠头右侧回显当前参数摘要；
+ * 底部动作条固定（预览 / 导出 / 发给 Agent），弹窗打开时自动渲染一次初始预览。
  * 导出会临时 fit 到「全部可见图层」范围（若选 all）并恢复相机。
  */
 export function ExportMapDialog(props: {
@@ -60,8 +65,10 @@ export function ExportMapDialog(props: {
   layers: ExportLayerSummary[]
   mapRef: { current: MapLibreMap | null }
   t: WebgisT
-  /** 每次导出（下载或给 AI）都回调一次：上传 host → 解除 webgis_export_map 的等待 + 更新「最近一次出图」。 */
-  onExported?: (dataUrl: string, width: number, height: number, title: string) => void
+  /** 每次导出（下载或发给 Agent）都回调一次：上传 host → 解除 webgis_export_map 的等待 + 更新「最近一次出图」。 */
+  onExported?: (dataUrl: string, width: number, height: number, title: string) => void | Promise<void>
+  /** 「发给 Agent」成功后的回调（父组件负责关窗与提示）。 */
+  onSentToAgent?: () => void
   /** host 出图请求预填（webgis_export_map）。 */
   prefill?: ExportPrefill | null
 }): JSX.Element | null {
@@ -78,8 +85,11 @@ export function ExportMapDialog(props: {
   const [extent, setExtent] = useState<'view' | 'all'>('view')
   const [sizeMode, setSizeMode] = useState<SizeMode>('window')
   const [scale2, setScale2] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const [busyKind, setBusyKind] = useState<BusyKind>(null)
   const [err, setErr] = useState('')
+  /** 两个设置分组的折叠态（默认展开）。 */
+  const [openLayers, setOpenLayers] = useState(true)
+  const [openOutput, setOpenOutput] = useState(true)
   const previewRef = useRef<HTMLCanvasElement | null>(null)
 
   // 语言切换：版权注记仍是默认值时跟着换语言（显式 note 由 AI 提供，不覆盖）。
@@ -116,6 +126,7 @@ export function ExportMapDialog(props: {
   }
 
   const items = legendItemsFromLayers(props.layers, { ids: [...selected], t })
+  const visibleCount = props.layers.filter((l) => l.visible !== false).length
 
   /** 若选 all：把相机临时 fit 到选中层并集 bbox；返回恢复函数。 */
   const prepareExtent = async (map: MapLibreMap): Promise<() => void> => {
@@ -177,36 +188,64 @@ export function ExportMapDialog(props: {
 
   const runPreview = async (): Promise<void> => {
     if (!previewRef.current) return
-    const canvas = await build()
-    if (!canvas) return
-    const ctx = previewRef.current.getContext('2d')
-    const maxW = 480
-    const s = Math.min(1, maxW / canvas.width)
-    previewRef.current.width = Math.round(canvas.width * s)
-    previewRef.current.height = Math.round(canvas.height * s)
-    ctx?.drawImage(canvas, 0, 0, previewRef.current.width, previewRef.current.height)
+    setBusyKind('preview')
+    try {
+      const canvas = await build()
+      if (!canvas) return
+      const ctx = previewRef.current.getContext('2d')
+      const maxW = 480
+      const s = Math.min(1, maxW / canvas.width)
+      previewRef.current.width = Math.round(canvas.width * s)
+      previewRef.current.height = Math.round(canvas.height * s)
+      ctx?.drawImage(canvas, 0, 0, previewRef.current.width, previewRef.current.height)
+    } finally {
+      setBusyKind(null)
+    }
   }
 
+  // 打开弹窗后自动渲染一次初始预览（与导出同一条组装路径，参数改动用户可再点预览刷新）。
+  const previewOnceRef = useRef<() => Promise<void>>(async () => {})
+  previewOnceRef.current = runPreview
+  useEffect(() => {
+    if (!props.open) return
+    const id = window.setTimeout(() => { void previewOnceRef.current() }, 120)
+    return () => window.clearTimeout(id)
+  }, [props.open])
+
   const runExport = async (toAi: boolean): Promise<void> => {
-    if (busy) return
-    setBusy(true)
+    if (busyKind) return
+    setBusyKind(toAi ? 'send' : 'export')
     try {
       const canvas = await build()
       if (!canvas) return
       const dataUrl = canvasToDataUrl(canvas)
-      // 两条路**都要上报 host**。曾经只有「导出并给 AI 看」上报，于是用户在 AI 等待期间点
-      // 「导出 PNG」（拿到文件就满足了）时，host 收不到任何消息 → 干等到 60s 超时，看起来像卡死。
+      // 两条路**都要上报 host**。曾经只有「发给 Agent」上报，于是用户在 AI 等待期间点
+      // 「导出」（拿到文件就满足了）时，host 收不到任何消息 → 干等到 60s 超时，看起来像卡死。
       // 上报的另一个收益：任何一次手动导出都会更新「最近一次出图」，webgis_get_export_map 随时能取到。
-      if (props.onExported) props.onExported(dataUrl, canvas.width, canvas.height, title)
+      if (props.onExported) await props.onExported(dataUrl, canvas.width, canvas.height, title)
       else if (toAi) downloadCanvas(canvas, exportFilename(title))
       // 纯下载路径额外给用户落一份文件
       if (!toAi) downloadCanvas(canvas, exportFilename(title))
+      if (toAi) props.onSentToAgent?.()
     } finally {
-      setBusy(false)
+      setBusyKind(null)
     }
   }
 
+  /** 折叠头摘要：组件 · 范围 · 尺寸 · 清晰度。 */
+  const outputSummary = ((): string => {
+    const parts: string[] = []
+    const comps = [showLegend ? t('export.legend') : '', showNorth ? t('export.north') : '', showScale ? t('export.scale') : '']
+      .filter(Boolean)
+    parts.push(comps.length > 0 ? comps.join('·') : t('export.summaryNone'))
+    parts.push(extent === 'all' ? t('export.extentAll') : t('export.extentView'))
+    parts.push(sizeMode === 'window' ? t('export.sizeWindow') : sizeMode === '4k' ? '4K' : '1920×1080')
+    if (scale2) parts.push('2×')
+    return parts.join(' | ')
+  })()
+
   if (!props.open) return null
+  const busy = busyKind !== null
   return (
     <div className={styles.exportOverlay} onPointerDown={props.onClose}>
       <div className={styles.exportCard} onPointerDown={(e) => e.stopPropagation()}>
@@ -219,45 +258,68 @@ export function ExportMapDialog(props: {
             <span className={styles.exportLabel}>{t('export.titleLabel')}</span>
             <input className={styles.exportInput} value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t('export.titlePh')} />
           </label>
-          <div className={styles.exportField}>
-            <span className={styles.exportLabel}>{t('export.layersLabel')}</span>
-            <div className={styles.exportLayerList}>
-              {props.layers.filter((l) => l.visible !== false).map((l) => (
-                <label key={l.id} className={styles.exportLayerItem}>
-                  <input type="checkbox" checked={selected.has(l.id)} onChange={() => toggle(l.id)} />
-                  <span className={styles.exportSwatch} style={{ background: l.fillColor ?? l.color }} />
-                  {l.name}
-                </label>
-              ))}
-            </div>
+
+          {/* 分组 1：图层（折叠头右侧回显已选数量） */}
+          <div className={styles.exportSection}>
+            <button type="button" className={styles.exportSectionHead} onClick={() => setOpenLayers((v) => !v)}>
+              <span className={styles.exportSectionArrow} aria-hidden="true">{openLayers ? '▾' : '▸'}</span>
+              <span className={styles.exportSectionTitle}>{t('export.sectionLayers')}</span>
+              <span className={styles.exportSectionSummary}>{t('export.selected', { n: String(selected.size), total: String(visibleCount) })}</span>
+            </button>
+            {openLayers && (
+              <div className={styles.exportSectionBody}>
+                <div className={styles.exportLayerList}>
+                  {props.layers.filter((l) => l.visible !== false).map((l) => (
+                    <label key={l.id} className={styles.exportLayerItem}>
+                      <input type="checkbox" checked={selected.has(l.id)} onChange={() => toggle(l.id)} />
+                      <span className={styles.exportSwatch} style={{ background: l.fillColor ?? l.color }} />
+                      {l.name}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
-          <div className={styles.exportField}>
-            <span className={styles.exportLabel}>{t('export.componentsLabel')}</span>
-            <label className={styles.exportCheck}><input type="checkbox" checked={showLegend} onChange={(e) => setShowLegend(e.target.checked)} />{t('export.legend')}</label>
-            <label className={styles.exportCheck}><input type="checkbox" checked={showNorth} onChange={(e) => setShowNorth(e.target.checked)} />{t('export.north')}</label>
-            <label className={styles.exportCheck}><input type="checkbox" checked={showScale} onChange={(e) => setShowScale(e.target.checked)} />{t('export.scale')}</label>
+
+          {/* 分组 2：版式与输出（组件 / 范围 / 尺寸 / 清晰度 合并折叠 + 同行紧凑排布） */}
+          <div className={styles.exportSection}>
+            <button type="button" className={styles.exportSectionHead} onClick={() => setOpenOutput((v) => !v)}>
+              <span className={styles.exportSectionArrow} aria-hidden="true">{openOutput ? '▾' : '▸'}</span>
+              <span className={styles.exportSectionTitle}>{t('export.sectionOutput')}</span>
+              <span className={styles.exportSectionSummary}>{outputSummary}</span>
+            </button>
+            {openOutput && (
+              <div className={styles.exportSectionBody}>
+                <div className={styles.exportRow}>
+                  <span className={styles.exportRowLabel}>{t('export.componentsLabel')}</span>
+                  <label className={styles.exportCheck}><input type="checkbox" checked={showLegend} onChange={(e) => setShowLegend(e.target.checked)} />{t('export.legend')}</label>
+                  <label className={styles.exportCheck}><input type="checkbox" checked={showNorth} onChange={(e) => setShowNorth(e.target.checked)} />{t('export.north')}</label>
+                  <label className={styles.exportCheck}><input type="checkbox" checked={showScale} onChange={(e) => setShowScale(e.target.checked)} />{t('export.scale')}</label>
+                </div>
+                <div className={styles.exportRow}>
+                  <span className={styles.exportRowLabel}>{t('export.extentLabel')}</span>
+                  <label className={styles.exportCheck}><input type="radio" name="extent" checked={extent === 'view'} onChange={() => setExtent('view')} />{t('export.extentView')}</label>
+                  <label className={styles.exportCheck}><input type="radio" name="extent" checked={extent === 'all'} onChange={() => setExtent('all')} />{t('export.extentAll')}</label>
+                </div>
+                <div className={styles.exportRow}>
+                  <span className={styles.exportRowLabel}>{t('export.sizeLabel')}</span>
+                  <label className={styles.exportCheck}><input type="radio" name="size" checked={sizeMode === 'window'} onChange={() => setSizeMode('window')} />{t('export.sizeWindow')}</label>
+                  <label className={styles.exportCheck}><input type="radio" name="size" checked={sizeMode === '1920'} onChange={() => setSizeMode('1920')} />1920×1080</label>
+                  <label className={styles.exportCheck}><input type="radio" name="size" checked={sizeMode === '4k'} onChange={() => setSizeMode('4k')} />4K</label>
+                  <label className={styles.exportCheck}><input type="checkbox" checked={scale2} onChange={(e) => setScale2(e.target.checked)} />{t('export.quality2x')}</label>
+                </div>
+              </div>
+            )}
           </div>
-          <label className={styles.exportField}>
-            <span className={styles.exportLabel}>{t('export.extentLabel')}</span>
-            <label className={styles.exportCheck}><input type="radio" name="extent" checked={extent === 'view'} onChange={() => setExtent('view')} />{t('export.extentView')}</label>
-            <label className={styles.exportCheck}><input type="radio" name="extent" checked={extent === 'all'} onChange={() => setExtent('all')} />{t('export.extentAll')}</label>
-          </label>
-          <label className={styles.exportField}>
-            <span className={styles.exportLabel}>{t('export.sizeLabel')}</span>
-            <label className={styles.exportCheck}><input type="radio" name="size" checked={sizeMode === 'window'} onChange={() => setSizeMode('window')} />{t('export.sizeWindow')}</label>
-            <label className={styles.exportCheck}><input type="radio" name="size" checked={sizeMode === '1920'} onChange={() => setSizeMode('1920')} />1920×1080</label>
-            <label className={styles.exportCheck}><input type="radio" name="size" checked={sizeMode === '4k'} onChange={() => setSizeMode('4k')} />4K</label>
-          </label>
-          <label className={styles.exportField}>
-            <span className={styles.exportLabel}>{t('export.qualityLabel')}</span>
-            <label className={styles.exportCheck}><input type="checkbox" checked={scale2} onChange={(e) => setScale2(e.target.checked)} />{t('export.quality2x')}</label>
-          </label>
+
           {err && <div className={styles.exportErr}>{err}</div>}
           <canvas ref={previewRef} className={styles.exportPreview} hidden={items.length === 0} />
+        </div>
+        <div className={styles.exportFooter}>
           <div className={styles.exportActions}>
-            <button className={styles.exportBtn} disabled={busy} onClick={() => void runPreview()}>{t('export.preview')}</button>
-            <button className={styles.exportBtn} disabled={busy} onClick={() => void runExport(false)}>{busy ? t('export.exporting') : t('export.exportPng')}</button>
-            <button className={styles.exportBtnPrimary} disabled={busy} onClick={() => void runExport(true)}>{t('export.exportToAi')}</button>
+            <button className={styles.exportBtn} disabled={busy} onClick={() => void runPreview()}>{busyKind === 'preview' ? t('export.previewing') : t('export.preview')}</button>
+            <button className={styles.exportBtn} disabled={busy} onClick={() => void runExport(false)}>{busyKind === 'export' ? t('export.exporting') : t('export.exportPng')}</button>
+            <button className={styles.exportBtnPrimary} disabled={busy} onClick={() => void runExport(true)}>{busyKind === 'send' ? t('export.sending') : t('export.sendToAgent')}</button>
           </div>
         </div>
       </div>

@@ -283,11 +283,13 @@
 .layerPanelHead {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 8px 10px;
   border-bottom: 1px solid #2d3a4f;
 }
 
+/* 折叠入口：始终保留最小宽度并带箭头，避免被右侧操作按钮挤成 0 宽而消失 */
 .layerPanelToggle {
   appearance: none;
   background: 0 0;
@@ -298,16 +300,24 @@
   font-weight: 600;
   cursor: pointer;
   padding: 2px 0;
-  flex: 1;
+  flex: 1 1 110px;
+  min-width: 96px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   text-align: left;
   white-space: nowrap;
   overflow: hidden;
 }
+.layerPanelToggleArrow { color: #9fb0c3; font-size: 11px; }
 
 .layerPanelHeadActions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
-  flex: none;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .layerImportBtn,
@@ -1401,7 +1411,9 @@
 .exportCard {
   width: min(92vw, 480px);
   max-height: 88vh;
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: rgba(18, 28, 40, 0.98);
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 12px;
@@ -1428,7 +1440,15 @@
   padding: 2px 6px;
 }
 .exportClose:hover { color: #fff; }
-.exportBody { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 10px; }
+.exportBody {
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+}
 .exportField { display: flex; flex-direction: column; gap: 4px; }
 .exportLabel { color: #9fb0c3; font-size: 12px; }
 .exportInput {
@@ -1446,7 +1466,53 @@
 .exportCheck { display: inline-flex; align-items: center; gap: 4px; margin-right: 8px; }
 .exportPreview { max-width: 100%; margin-top: 2px; border-radius: 6px; border: 1px solid rgba(255,255,255,.15); background:#000; }
 .exportErr { color: #f87171; font-size: 12px; }
-.exportActions { display: flex; gap: 8px; margin-top: 4px; }
+.exportFooter {
+  flex: none;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 10px 14px;
+  background: rgba(18, 28, 40, 0.98);
+}
+.exportActions { display: flex; gap: 8px; }
+
+/* 设置分组（图层 / 版式与输出）：折叠头 + 右侧参数摘要 */
+.exportSection {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.exportSectionHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 0;
+  color: #e6edf3;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.exportSectionHead:hover { background: rgba(255, 255, 255, 0.06); }
+.exportSectionArrow { color: #9fb0c3; flex: none; }
+.exportSectionTitle { flex: none; }
+.exportSectionSummary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #9fb0c3;
+  font-weight: 400;
+  font-size: 11.5px;
+  text-align: right;
+}
+.exportSectionBody { padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 8px; }
+.exportRow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.exportRowLabel { color: #9fb0c3; font-size: 12px; min-width: 34px; }
+.exportPreview { max-height: 42vh; object-fit: contain; }
 .exportBtn, .exportBtnPrimary {
   flex: 1;
   background: #26344a;
@@ -1684,3 +1750,78 @@
   border-color: transparent;
   color: var(--dsw-alias-text-l2, #64748b);
 }
+
+
+/* ============ 图层面板：可调整大小 + 折叠胶囊 + 行内更多按钮 ============ */
+.layerResizeHandle {
+  position: absolute;
+  z-index: 3;
+  touch-action: none;
+}
+.layerResizeRight {
+  top: 0;
+  right: -3px;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+}
+.layerResizeBottom {
+  left: 0;
+  bottom: -3px;
+  height: 8px;
+  width: 100%;
+  cursor: row-resize;
+}
+.layerResizeCorner {
+  right: -4px;
+  bottom: -4px;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  border-right: 2px solid #3b82f6;
+  border-bottom: 2px solid #3b82f6;
+  border-bottom-right-radius: 10px;
+  opacity: 0.6;
+}
+.layerResizeHandle:hover { opacity: 1; }
+.layerPanelResizing { user-select: none; }
+
+/* 折叠态：带文字的紧凑胶囊（比无文字方块更易识别） */
+.layerPanelPill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 16px;
+  border: 1px solid #2d3a4f;
+  background: rgba(26, 35, 50, 0.92);
+  color: #e7ecf3;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  white-space: nowrap;
+}
+.layerPanelPill:hover { border-color: #3b82f6; }
+.layerPanelPillArrow { color: #9fb0c3; font-size: 11px; }
+
+/* 行尾「更多」按钮：左键打开菜单，替代遮挡图层名的原生 title 提示 */
+.layerRowMore {
+  appearance: none;
+  flex: none;
+  background: 0 0;
+  border: 0;
+  color: #9aa8bc;
+  font: inherit;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  opacity: 0.45;
+  transition: opacity 120ms ease;
+}
+.layerRow:hover .layerRowMore,
+.layerRowMore:focus-visible { opacity: 1; }
+.layerRowMore:hover { background: rgba(255, 255, 255, 0.08); color: #e7ecf3; }

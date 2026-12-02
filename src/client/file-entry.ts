@@ -116,6 +116,11 @@ function setEntryToast(next: FileEntryToast | null, autoHideMs = 0): void {
   }
 }
 
+/** 其他模块（如出图弹窗「发给 Agent」）复用同一条顶部提示条。 */
+export function showFileEntryToast(kind: FileEntryToast['kind'], text: string, autoHideMs = 0): void {
+  setEntryToast({ kind, text }, autoHideMs)
+}
+
 export function useFileEntryToast(): FileEntryToast | null {
   return useSyncExternalStore(
     (fn) => {

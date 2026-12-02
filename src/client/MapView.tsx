@@ -9,6 +9,7 @@ import type { WebgisT } from './webgis-i18n.js'
 import { ensure } from './chunk-loader.js'
 import { sessionUrl } from './sessionUrl.js'
 import { postJsonReportingFailure } from './post-json.js'
+import { showFileEntryToast } from './file-entry.js'
 import { AMAP_VEC_TILES, BASE_MAPS, baseMapAction, isGcj02Basemap, type BaseMapDef } from '../basemaps.js'
 import { gcj02ToWgs84, transformGeoJsonCoords, wgs84ToGcj02 } from '../crs-gcj02.js'
 import type { OverlayService } from '../webgis-services.js'
@@ -76,7 +77,8 @@ interface ExportDialogProps {
   mapRef: { current: MapLibreMap | null }
   t: WebgisT
   prefill?: ExportPrefill | null
-  onExported?: (dataUrl: string, width: number, height: number, title: string) => void
+  onExported?: (dataUrl: string, width: number, height: number, title: string) => void | Promise<void>
+  onSentToAgent?: () => void
 }
 
 /** 全帧 WebGIS 地图（GIS 模式下填满对话页主区域）。 */
@@ -112,10 +114,13 @@ export function MapView({
     }
     deckRef.current?.clearSelection()
   }
-  /** 出图结果上传 host（下载与「导出并给 AI 看」共用；带 AI 请求的 seq 回传，供等待中的 webgis_export_map 收）。
+  /** 出图结果上传 host（下载与「发给 Agent」共用；带 AI 请求的 seq 回传，供等待中的 webgis_export_map 收）。
    *  成功回传后消费掉 seq：之后关闭弹窗不会再发一个本该无效的「取消」信号。失败静默（本地下载仍可用）。 */
+  /** 本次上报是否在答复一个等待中的 AI 出图请求（发给 Agent 时用来选提示文案）。 */
+  const exportWasWaitingRef = useRef(false)
   const postExportImage = async (dataUrl: string, width: number, height: number, title: string): Promise<void> => {
     const seq = lastExportSeq.current
+    exportWasWaitingRef.current = seq > 0
     try {
       await fetch(sessionUrl(sessionRef.current, '/webgis/export-image'), {
         method: 'POST',
@@ -982,7 +987,16 @@ export function MapView({
           mapRef={mapRef}
           t={t}
           prefill={exportPrefill}
-          onExported={(dataUrl, width, height, title) => void postExportImage(dataUrl, width, height, title)}
+          onExported={(dataUrl, width, height, title) => postExportImage(dataUrl, width, height, title)}
+          onSentToAgent={() => {
+            // 手动「发给 Agent」：上传成功后关窗并给出明确反馈，避免看起来像按钮没反应。
+            setExportOpen(false)
+            showFileEntryToast(
+              'ok',
+              exportWasWaitingRef.current ? t('export.sentToAgentWaiting') : t('export.sentToAgent'),
+              4000,
+            )
+          }}
         />
       )}
     </div>
