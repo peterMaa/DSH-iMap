@@ -1,5 +1,5 @@
 /**
- * duckmap GIS 工具层 · 信息类域：layer_info / feature_summary。注册逻辑与工具行为
+ * dsh-duckmap GIS 工具层 · 信息类域：layer_info / feature_summary。注册逻辑与工具行为
  * 与拆分前 geo-tools.ts 完全一致，仅把 sess/schema/文案等共享件来源从大闭包改为 runtime 参数 rt。
  */
 import type { Context } from '@deepseek-ai/cordis'

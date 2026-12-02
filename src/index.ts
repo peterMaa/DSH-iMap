@@ -1,7 +1,7 @@
 import { filterFullLocation } from './duckdb/location-filter.js'
 import { summarizeFullField } from './duckdb/field-summary.js'
 /**
- * duckmap host 侧：注册工具与 HTTP 路由。
+ * dsh-duckmap host 侧：注册工具与 HTTP 路由。
  * 维护一个进程内地图状态（数据集 + 导航意图），客户端轮询 /webgis/state 消费。
  */
 import { readFile, writeFile } from 'node:fs/promises'
@@ -80,7 +80,7 @@ import {
   handleServicesVisibility, handleStaticAsset,
 } from './routes-misc.js'
 
-export const name = 'duckmap'
+export const name = 'dsh-duckmap'
 // cordis 4.0.2+ 对「未在 inject 里声明的服务」有访问护栏。settings = dsh-settings 的 SettingsProvider
 // (ctx.settings)，0.1.2-rc.1 起要用 installSection 就必须显式注入；0.1.1 也提供该服务，注入无副作用。
 export const inject = ['tools', 'webServer', 'attachments', 'llm', 'credentials', 'settings']

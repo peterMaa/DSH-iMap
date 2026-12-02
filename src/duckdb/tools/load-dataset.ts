@@ -82,7 +82,7 @@ export function registerLoadDatasetTool(ctx: Context, { engine, sess, getAmapKey
           let path = resolveSourceLocal(source)
           if (remote) {
             const { buffer } = await fetchData(source, { maxBytes: 32 * 1024 * 1024 })
-            tempDir = await mkdtemp(join(tmpdir(), 'duckmap-csv-'))
+            tempDir = await mkdtemp(join(tmpdir(), 'dsh-duckmap-csv-'))
             path = join(tempDir, 'source.csv')
             await writeFile(path, buffer)
           }

@@ -74,7 +74,7 @@ let coordsLayer
 let geomLayer
 
 before(async () => {
-  dir = join(tmpdir(), `duckmap-arrow-vp-${process.pid}`)
+  dir = join(tmpdir(), `dsh-duckmap-arrow-vp-${process.pid}`)
   mkdirSync(dir, { recursive: true })
   writeFileSync(
     join(dir, 'pts.csv'),

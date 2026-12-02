@@ -1,5 +1,5 @@
 /**
- * duckmap GIS 工具层 · 空间统计域（功能 4）：kernel_density / average_nearest_neighbor /
+ * dsh-duckmap GIS 工具层 · 空间统计域（功能 4）：kernel_density / average_nearest_neighbor /
  * moran_i / moran_inspect / local_moran。
  *
  * 莫兰指数按「先诊断 → 用户确认 → 再计算」的流程设计：

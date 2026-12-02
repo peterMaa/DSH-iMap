@@ -917,7 +917,7 @@ async function loadExternalLayerSource(
         return normalizeFC(await parseShapefileBuffer(Buffer.from(bytes), ext) as never)
       }
       // 其余 GDAL 矢量格式（.gpkg / .fgb / .parquet）落临时文件再交 loadDataset
-      const tmp = await mkdtemp(join(tmpdir(), 'duckmap-rgispkg-'))
+      const tmp = await mkdtemp(join(tmpdir(), 'dsh-duckmap-rgispkg-'))
       try {
         const tmpFile = join(tmp, basename(entryKey))
         await writeFile(tmpFile, bytes)
@@ -1167,7 +1167,7 @@ async function exportBigDuckLayerBytes(
   safeBase: string,
 ): Promise<{ relPath: string; bytes: Uint8Array } | null> {
   if (!layer.duckTable) return null
-  const tmp = await mkdtemp(join(tmpdir(), 'duckmap-pkg-export-'))
+  const tmp = await mkdtemp(join(tmpdir(), 'dsh-duckmap-pkg-export-'))
   try {
     if (layer.duckCoords) {
       const desc = await engine.describe(layer.duckTable)

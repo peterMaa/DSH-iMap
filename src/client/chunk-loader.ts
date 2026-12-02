@@ -7,8 +7,8 @@
  *    `window.__dshWebgisAsync._r`，见 tsdown.config.ts 的 INTRO）。
  *
  * 因此按需加载协议：
- *  1. ensure(name) 注入 `<script src="/webgis/<name>.js">`（该文件顶层即 `load({ id:'duckmap/<name>' })`）；
- *  2. 用捕获的 loader require 解析 `duckmap/<name>` → 触发 chunk factory 执行（其顶层 require('react')
+ *  1. ensure(name) 注入 `<script src="/webgis/<name>.js">`（该文件顶层即 `load({ id:'dsh-duckmap/<name>' })`）；
+ *  2. 用捕获的 loader require 解析 `dsh-duckmap/<name>` → 触发 chunk factory 执行（其顶层 require('react')
  *     从 loader 模块表解析，全页共享单 React）并返回 module.exports；
  *  3. chunk 入口还可额外 `registerChunk(name, api)` 自注册（双通道判重，谁先到用谁）。
  *
@@ -24,7 +24,7 @@ interface AsyncRegistry {
   _m: Record<string, ChunkApi>
   /** 进行中的 ensure Promise（并发判重）。 */
   _p: Record<string, Promise<ChunkApi>>
-  /** 由 bundle intro 捕获的 loader require（`duckmap/<name>` 解析 + 触发 factory）。 */
+  /** 由 bundle intro 捕获的 loader require（`dsh-duckmap/<name>` 解析 + 触发 factory）。 */
   _r: ((id: string) => unknown) | null
 }
 
@@ -70,7 +70,7 @@ export function ensure(name: string, timeoutMs = 15000): Promise<ChunkApi> {
   if (pending) return pending
 
   const file = CHUNK_FILES[name] ?? `${name}.js`
-  const id = `duckmap/${name}`
+  const id = `dsh-duckmap/${name}`
   const p = new Promise<ChunkApi>((resolve, reject) => {
     const deadline = Date.now() + timeoutMs
     let scriptInjected = false

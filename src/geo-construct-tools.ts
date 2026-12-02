@@ -1,5 +1,5 @@
 /**
- * duckmap GIS 工具层 · 构造类域：buffer / centroids / convex_hull / bounding_box /
+ * dsh-duckmap GIS 工具层 · 构造类域：buffer / centroids / convex_hull / bounding_box /
  * dissolve / simplify / explode。注册逻辑与工具行为与拆分前 geo-tools.ts 完全一致，
  * 仅把 sess/schema/文案等共享件来源从大闭包改为 runtime 参数 rt。
  */

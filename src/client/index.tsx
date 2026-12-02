@@ -61,7 +61,7 @@ export function apply(ctx: Context): void {
   // locale: WEBGIS_NS → DSH 渲染器给该入口注入随语言切换的 `t` prop（卡片内部文案仍走词典）。
   ctx.slots.inject('settings.plugins.tab', () => (console.info('[webgis] settings tab registered'), ctx.slots.register({
     name: 'settings.plugins.tab',
-    id: 'duckmap',
+    id: 'dsh-duckmap',
     order: 30,
     label: 'DuckMap',
     locale: WEBGIS_NS,
@@ -71,7 +71,7 @@ export function apply(ctx: Context): void {
   // （进 GIS 模式才拉）；此文件不再静态引 MapView/maplibre。
   ctx.slots.inject('shell.overlay', () => (console.info('[webgis] overlay slot registered (map surface)'), ctx.slots.register({
     name: 'shell.overlay',
-    id: 'duckmap-surface',
+    id: 'dsh-duckmap-surface',
     locale: WEBGIS_NS,
   } as { name: 'shell.overlay'; id: string; locale: 'webgis' }, GisSurface)))
 

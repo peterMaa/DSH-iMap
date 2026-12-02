@@ -95,7 +95,7 @@ export function registerGisAssistantSkill(ctx: Context): void {
         whenToUse: GIS_ASSISTANT_WHEN_TO_USE,
         content: GIS_ASSISTANT_SKILL_CONTENT,
         source: 'runtime',
-        provider: 'duckmap',
+        provider: 'dsh-duckmap',
         invocation: { userInvocable: true, modelInvocable: true },
       },
       {
@@ -104,7 +104,7 @@ export function registerGisAssistantSkill(ctx: Context): void {
         whenToUse: GIS_ASSISTANT_WHEN_TO_USE,
         content: GIS_ASSISTANT_SKILL_CONTENT,
         source: 'runtime',
-        provider: 'duckmap',
+        provider: 'dsh-duckmap',
         invocation: { userInvocable: true, modelInvocable: false },
       },
     ]

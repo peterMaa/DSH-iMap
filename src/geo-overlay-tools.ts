@@ -1,5 +1,5 @@
 /**
- * duckmap GIS 工具层 · 叠加类域（仅面；每侧先 union 成一个要素）：clip / intersect /
+ * dsh-duckmap GIS 工具层 · 叠加类域（仅面；每侧先 union 成一个要素）：clip / intersect /
  * difference / union。注册逻辑与工具行为与拆分前 geo-tools.ts 完全一致，
  * 仅把 sess/schema/文案等共享件来源从大闭包改为 runtime 参数 rt。
  */

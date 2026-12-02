@@ -20,7 +20,7 @@ import { registerGeoTools } from '../lib/geo-tools.js'
 
 let dir
 before(() => {
-  dir = join(tmpdir(), `duckmap-attr-filter-${process.pid}`)
+  dir = join(tmpdir(), `dsh-duckmap-attr-filter-${process.pid}`)
   mkdirSync(dir, { recursive: true })
 })
 after(() => {

@@ -1,5 +1,5 @@
 {
-  "name": "duckmap",
+  "name": "dsh-duckmap",
   "version": "0.2.2",
   "description": "DuckMap — DeepSeek Harness (DSH) WebGIS plugin: map reading, map manipulation and 3D world comprehension.",
   "keywords": [

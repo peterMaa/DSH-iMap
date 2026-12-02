@@ -1,9 +1,9 @@
 /**
- * duckmap 客户端 bundle 构建配置（复刻 DSH 仓库 tsdown.client.ts 的 clientConfig）。
+ * dsh-duckmap 客户端 bundle 构建配置（复刻 DSH 仓库 tsdown.client.ts 的 clientConfig）。
  * 产物为 CJS closure-factory：window.__ModuleLoader__.load({ id, factory })
  * externals 全部来自 DSH shell 冻结的模块表；其余依赖（maplibre-gl 等）内联进 bundle。
  *
- * 按需加载（多 chunk）：shell（id duckmap，lib/client.js）启动即 load；懒 chunk
+ * 按需加载（多 chunk）：shell（id dsh-duckmap，lib/client.js）启动即 load；懒 chunk
  * （gis/deck/draw/export）各自独立 cfg、outDir=assets、运行时由 shell 注入 <script> 二次 load。
  * 所有 cfg 保持 clean:false（clean 会清掉 tsc 逐文件产物与 assets/ 下 check-in 文件）。
  *
@@ -18,7 +18,7 @@ import { basename, dirname, resolve, sep } from 'node:path'
 import type { UserConfig } from 'tsdown'
 import { transform } from 'lightningcss'
 
-const PLUGIN_ID = 'duckmap'
+const PLUGIN_ID = 'dsh-duckmap'
 
 /** DSH shell 冻结的平台模块表（packages/client/web/src/platform.ts）。 */
 const PLATFORM_MODULES = [
@@ -189,7 +189,7 @@ function sourceAssetPath(source: string, importer: string): string {
 /** Node 内置模块 shim 插件（同一逻辑多 cfg 复用）。 */
 function makeNodeShimPlugin() {
   return {
-    name: 'duckmap-node-builtin-shims',
+    name: 'dsh-duckmap-node-builtin-shims',
     resolveId(source: string) {
       const id = NODE_SHIMS[source]
       return id ? `\0dsh-shim:${source}` : null
@@ -204,7 +204,7 @@ function makeNodeShimPlugin() {
 /** bundle 纯度门插件（平台模块 external；wire/类型层内联；其余 @deepseek-ai 值导入即构建错误）。 */
 function makePurityPlugin() {
   return {
-    name: 'duckmap-client-purity',
+    name: 'dsh-duckmap-client-purity',
     resolveId(source: string) {
       if (!source.startsWith('@deepseek-ai/')) return null
       if (CLIENT_EXTERNALS.includes(source)) return null
@@ -221,7 +221,7 @@ function makePurityPlugin() {
 /** CSS Modules 内联插件（lightningcss 编译 + <style data-plugin> 注入 + class map；同一逻辑多 cfg 复用）。 */
 function makeCssInlinePlugin() {
   return {
-    name: 'duckmap-css-modules-inline',
+    name: 'dsh-duckmap-css-modules-inline',
     resolveId(source: string, importer: string | undefined) {
       if (!source.endsWith('.module.css')) return null
       const abs = importer !== undefined ? sourceAssetPath(source, importer) : source
@@ -259,7 +259,7 @@ function makeCssInlinePlugin() {
 
 /**
  * 产物 intro：把 loader 下发给本 factory 的 require 挂到 async 注册表。
- * chunk 运行时二次 load 后，shell 用这个捕获的 require 解析 `duckmap/<name>` 即可
+ * chunk 运行时二次 load 后，shell 用这个捕获的 require 解析 `dsh-duckmap/<name>` 即可
  * 触发 chunk factory 执行（其中顶层 require('react') 从 loader 模块表解析，共享单 React）并取回 exports。
  */
 const INTRO = `var module = { exports: {} }; var exports = module.exports;`

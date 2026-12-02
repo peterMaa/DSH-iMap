@@ -290,7 +290,7 @@ test('applyRgisProjectToState：merge（追加到当前地图）与 replace（�
   })
   st.layers = [existing]
 
-  const dir = mkdtempSync(join(tmpdir(), 'duckmap-rgis-test-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-duckmap-rgis-test-'))
   try {
     writeFileSync(join(dir, 'extra.geojson'), JSON.stringify({
       type: 'FeatureCollection',
