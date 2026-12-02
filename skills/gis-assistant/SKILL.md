@@ -39,6 +39,7 @@ whenToUse: "当用户调用 /GIS小助手 或 /gis-assistant，或希望从现�
 
 当用户选定前 3 项之一，或在第 4 项“其他”中输入自定义要求后，立即高效执行：
 - **Excel / CSV / 矢量文件上图**：直接调用 `webgis_load_dataset`（已原生支持 `.xlsx` 多 Sheet、中文经纬度列、无坐标表离线省市区县自动转面/转点及高德地理编码；按需传 `sheet` 与 `geometryMode: "point" | "polygon"`，无需手写 Python 转换脚本）。
+- **RustGIS 工程导入 / 导出**：导入 `.rgis` / `.rgisx` / `.rgispkg` 工程文件请调用 `webgis_import_project`（支持 `mode: "replace"` 清空重开或 `"merge"` 追加到当前地图）；保存当前地图状态为工程请调用 `webgis_export_project`（默认 `format: "auto"`，>10 万行未物化大图层自动打包 `.rgispkg`）。
 - **方案正文 / 对话内的文本地址或政区上图**：整理成结构化数组直接调用 `webgis_geocode`（`geometryMode: "point"` 生成精确项目点图层，`geometryMode: "polygon"` 生成省/市/区县政区面图层）。
 - **视觉表达一步到位**：加载图层后，主动配合 `webgis_thematic`（分级/分类设色）或图层展示模式切换，让地图直接达到可汇报水准（插件会自动为用户展开左侧 GIS 地图窗口并缩放到目标区域）。
 - **结果汇报**：用 3~5 行精炼业务结论总结地图呈现的空间格局与关键发现。

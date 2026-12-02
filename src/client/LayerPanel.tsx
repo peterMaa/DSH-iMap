@@ -91,6 +91,7 @@ export function LayerPanel(props: {
   mapRef: { current: MapLibreMap | null }
   onDrawingActive: (active: boolean) => void
   onExportMap?: () => void
+  onAskProjectImportMode?: (fileName: string) => Promise<'merge' | 'replace' | null>
 }): JSX.Element {
   const [open, setOpen] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -206,6 +207,16 @@ export function LayerPanel(props: {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
+    let mode: 'merge' | 'replace' | undefined
+    if (/\.(rgis|rgisx|rgispkg)$/i.test(file.name)) {
+      if (props.onAskProjectImportMode) {
+        const chosen = await props.onAskProjectImportMode(file.name)
+        if (!chosen) return
+        mode = chosen
+      } else {
+        mode = 'replace'
+      }
+    }
     setBusy(true)
     try {
       const dataUrl: string = await new Promise((resolve, reject) => {
@@ -218,13 +229,28 @@ export function LayerPanel(props: {
       await fetch(sessionUrl(props.sessionId, '/webgis/import'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name: file.name, data }),
+        body: JSON.stringify({ name: file.name, data, ...(mode ? { mode } : {}) }),
       })
     } catch {
       // 导入失败靠轮询回显；如无新图层说明出错
     } finally {
       setBusy(false)
     }
+  }
+
+  /** 一键导出当前地图为 .rgis 工程（含 >10 万行未物化 DuckDB 大图层时后端自动打包 .rgispkg）。 */
+  const exportProject = (): void => {
+    const params = new URLSearchParams({ format: 'auto' })
+    const map = props.mapRef.current
+    if (map) {
+      const c = map.getCenter()
+      if (Number.isFinite(c.lng) && Number.isFinite(c.lat)) {
+        params.set('lng', c.lng.toFixed(6))
+        params.set('lat', c.lat.toFixed(6))
+        params.set('zoom', map.getZoom().toFixed(2))
+      }
+    }
+    downloadUrl(sessionUrl(props.sessionId, `/webgis/project-export?${params.toString()}`))
   }
 
   const clearAll = (): void => {
@@ -340,6 +366,15 @@ export function LayerPanel(props: {
               </button>
               <button
                 className={styles.layerImportBtn}
+                onClick={() => clickIfNotDragged(() => exportProject())}
+                disabled={busy}
+                title={props.t('project.saveTitle')}
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                {props.t('project.saveBtn')}
+              </button>
+              <button
+                className={styles.layerImportBtn}
                 onClick={() => fileRef.current?.click()}
                 disabled={busy}
                 onPointerDown={(e) => e.stopPropagation()}
@@ -359,7 +394,7 @@ export function LayerPanel(props: {
             <input
               ref={fileRef}
               type="file"
-              accept=".xlsx,.xls,.shp,.zip,.csv,.geojson,.json"
+              accept=".rgis,.rgisx,.rgispkg,.xlsx,.xls,.shp,.zip,.csv,.geojson,.json"
               hidden
               onChange={(e) => void onFileChange(e)}
             />

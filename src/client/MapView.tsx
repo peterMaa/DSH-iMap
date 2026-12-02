@@ -80,7 +80,15 @@ interface ExportDialogProps {
 }
 
 /** 全帧 WebGIS 地图（GIS 模式下填满对话页主区域）。 */
-export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
+export function MapView({
+  sessionId,
+  t,
+  onAskProjectImportMode,
+}: {
+  sessionId?: string
+  t: WebgisT
+  onAskProjectImportMode?: (fileName: string) => Promise<'merge' | 'replace' | null>
+}) {
   const containerRef = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MapLibreMap | null>(null)
   const markerRef = useRef<maplibregl.Marker | null>(null)
@@ -963,6 +971,7 @@ export function MapView({ sessionId, t }: { sessionId?: string; t: WebgisT }) {
         mapRef={mapRef}
         onDrawingActive={(active) => { drawingActiveRef.current = active }}
         onExportMap={() => openExport(null)}
+        onAskProjectImportMode={onAskProjectImportMode}
       />
       {attrLayer && <AttributeDrawer layer={attrLayer} sessionId={sessionId} t={t} onClose={() => setAttrLayer(null)} />}
       {ExportDialogComp && (

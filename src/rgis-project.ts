@@ -1,0 +1,1666 @@
+/**
+ * RustGIS (.rgis / .rgisx / .rgispkg) 工程文件双向编解码器。
+ *
+ * 严格对齐 RustGIS Format 2 规范（schema/project.schema.json、crates/engine/src/project.rs、
+ * crates/map/src/lib.rs、crates/map/src/symbology.rs）：
+ * - .rgis / .rgisx：单 UTF-8 JSON 文档；
+ * - .rgispkg：ZIP 归档容器（内含 .rgis 工程 JSON 及外部大图层/附属文件）；
+ * - 图层叠放顺序：RustGIS index 0 在最顶层 ↔ DSH-iMap 数组末尾在最顶层（导入导出双向反转）；
+ * - 分级专题断点：RustGIS Graduated.breaks 存 k 个每级上界 ↔ DSH-iMap ThematicSpec.breaks 存 k-1 个内部分界点；
+ * - 混合几何：导出时按 Point / Polyline / Polygon 自动拆分（无几何属性行写入 Project.tables）；
+ * - 凭据安全：导出自动剥离瓦片 URL 中的私有密钥参数与 Basic Auth；本地导入拒绝 ../ 路径穿越。
+ */
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
+import { tmpdir } from 'node:os'
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
+import { bbox as turfBbox } from '@turf/bbox'
+import { toWgs84 } from '@turf/projection'
+import type { BBox, Feature, FeatureCollection, Geometry, Position } from 'geojson'
+import { makeResultLayer, normalizeFC, RESULT_COLORS, type GisLayer } from './geo-processing.js'
+import { NO_DATA_COLOR, numericValue, type ClassifyMethod, type ThematicSpec } from './thematic.js'
+import { upsertService, type OverlayService } from './webgis-services.js'
+import { readServices, writeServices } from './webgis-services-io.js'
+import type { NavigateIntent, WebgisState } from './session-state.js'
+import {
+  buildGeomExpr, DUCK_RID, geometryRowsToGeoJSON, getDuckDb, quoteIdent, rowsToGeoJSON,
+  type DuckDbEngine,
+} from './duckdb.js'
+import { loadCsvTextAsync, loadDataset, parseShapefileBuffer } from './dataset-load.js'
+import { stripBom } from './text-utils.js'
+
+/** 当前写入的 RustGIS 工程格式版本。 */
+export const RGIS_FORMAT = 2
+/** 当前支持读取的最高格式版本。 */
+export const RGIS_READ_FORMAT = 2
+/** RustGIS 单层内嵌要素数阈值：超过 10 万行的未物化 DuckDB 图层在自动模式下升级为 .rgispkg。 */
+export const RGIS_EMBED_LIMIT = 100_000
+/** 单工程文件读取安全上限（256 MiB，对齐 Web 护栏）。 */
+export const RGIS_MAX_BYTES = 256 * 1024 * 1024
+/** 识别 .rgis / .rgisx / .rgispkg 后缀。 */
+export const RGIS_EXT_RE = /\.(rgis|rgisx|rgispkg)$/i
+
+export function isRgisFileName(nameOrPath: string): boolean {
+  const clean = nameOrPath.split(/[?#]/)[0]?.trim() ?? ''
+  return RGIS_EXT_RE.test(clean)
+}
+
+/** 当前支持的 RustGIS Format 2 能力名集合（已知能力可正常解析或安全降级提示；未知能力拒绝打开）。 */
+export const SUPPORTED_RGIS_CAPABILITIES = new Set<string>([
+  'project-crs',
+  'crs-wkt',
+  'native-coordinates',
+  'tile-resampling',
+  'classified-point-size',
+  'normalized-legend-urls',
+  'table-export-order',
+  'tabulate-intersection-unit',
+  'tabulate-intersection-empty-zones',
+  'slope-percent',
+  'dggs-system',
+  'zarr-window',
+  'blank-paper',
+  'picture-markers',
+  'svg-markers',
+  'field-origin',
+  'field-generation',
+  'field-package',
+  'field-conflicts',
+  'offline-map-area-id',
+  'label-guide',
+  'label-weight',
+  'label-clearance',
+  'label-duplicates',
+  'graticule-mgrs',
+  'graticule-on-top',
+  'graticule-color',
+  'shaded-relief-effects',
+  'shaded-relief-light',
+  'shaded-relief-shadow-softness',
+  'terrain-block',
+  'terrain-block-shape',
+  'terrain-block-polygon',
+  'terrain-water',
+  'terrain-water-shore',
+  'terrain-block-water',
+  'terrain-block-water-bed',
+  'terrain-block-walls-layer',
+  'terrain-block-walls-top',
+  'layout-element-background',
+  'layout-element-ink',
+  'layout-element-wrap',
+  'layout-text-block',
+  'layout-text-size',
+  'layout-text-statistics',
+  'layout-chart-data',
+  'layout-chart-look',
+  'layout-chart-classes',
+  'layout-chart-stack',
+  'layout-chart-facing',
+  'layout-chart-outline',
+  'layout-frame-border',
+  'layout-section',
+  'layout-profile',
+  'layout-legend-fit',
+  'layout-legend-class-labels',
+  'layout-legend-counts',
+  'layout-legend-order',
+  'layout-scale-bar-details',
+  'layout-page-color',
+  'layout-publication-parts',
+  'layout-publication-legend',
+])
+
+// ---- RustGIS 协议类型（精简强类型） ----
+
+export interface RgisCoord {
+  x: number
+  y: number
+}
+
+export type RgisCrs =
+  | 'LonLat'
+  | 'WebMercator'
+  | { Epsg: number }
+  | { Proj: { label: string; proj4: string; wkt?: string | null } }
+
+export type RgisGeometryType = 'Point' | 'Polyline' | 'Polygon' | 'None'
+export type RgisFieldType = 'Integer' | 'Double' | 'Text' | 'Boolean' | 'Date' | 'DateTime'
+
+export interface RgisField {
+  name: string
+  ty: RgisFieldType
+  alias?: string | null
+}
+
+export type RgisValue =
+  | 'Null'
+  | { Int: number }
+  | { Float: number }
+  | { Text: string }
+  | { Bool: boolean }
+  | { Date: unknown }
+  | { DateTime: unknown }
+
+export type RgisGeometry =
+  | { Point: RgisCoord }
+  | { MultiPoint: RgisCoord[] }
+  | { Line: RgisCoord[][] }
+  | { Polygon: RgisCoord[][][] }
+
+export interface RgisFeature {
+  id: number
+  geometry?: RgisGeometry | null
+  attrs: RgisValue[]
+}
+
+export interface RgisDataset {
+  name: string
+  geometry_type: RgisGeometryType
+  fields: RgisField[]
+  features: RgisFeature[]
+  crs?: RgisCrs | null
+  held_in?: RgisCrs | null
+  source?: string | null
+}
+
+export interface RgisSymbol {
+  fill: [number, number, number, number]
+  stroke: [number, number, number, number]
+  stroke_width: number
+  size: number
+  marker: string | Record<string, unknown>
+}
+
+export type RgisRenderer =
+  | { Single: RgisSymbol }
+  | {
+      Unique: {
+        field: string
+        classes: Array<[string, RgisSymbol]>
+        other: RgisSymbol
+        ramp: string
+        class_labels?: Record<string, string>
+        other_label?: string | null
+      }
+    }
+  | {
+      Graduated: {
+        field: string
+        breaks: number[]
+        symbols: RgisSymbol[]
+        ramp: string
+        method: string
+        min: number
+        classes?: number
+        class_labels?: Record<string, string>
+      }
+    }
+  | {
+      Proportional: {
+        field: string
+        base: RgisSymbol
+        min_size: number
+        max_size: number
+        min: number
+        max: number
+      }
+    }
+
+export interface RgisCamera {
+  center: RgisCoord
+  res: number
+  bearing: number
+  pitch: number
+}
+
+export interface RgisTileLayer {
+  id?: string
+  name: string
+  kind?: string
+  url: string
+  visible?: boolean
+  tile_size?: number
+}
+
+export interface RgisLayer {
+  id: number
+  name: string
+  visible: boolean
+  dataset: RgisDataset
+  renderer: RgisRenderer
+  labels?: Record<string, unknown>
+  transparency?: number
+  min_scale?: number | null
+  max_scale?: number | null
+  definition_query?: string | null
+  selection?: number[]
+  expanded?: boolean
+  selectable?: boolean
+  graphics?: boolean
+  blend?: string
+  mask?: string | null
+  display_filters?: unknown[]
+  aggregation?: unknown | null
+  extrusion?: unknown | null
+  priority?: number
+  geometry_rev?: number
+  source?: { path?: string; [k: string]: unknown } | string | null
+}
+
+export interface RgisMap {
+  name: string
+  layers: RgisLayer[]
+  basemap?: string
+  tiles?: RgisTileLayer[]
+  camera?: RgisCamera
+  bookmarks?: unknown[]
+  graticule?: boolean
+  projection?: string
+  popup_mode?: string
+  label_display?: Record<string, unknown>
+  editing?: Record<string, unknown>
+  swipe?: unknown | null
+  view?: Record<string, unknown>
+  animation?: unknown[]
+  next_layer_id?: number
+}
+
+export interface RgisTable extends RgisDataset {
+  id: number
+}
+
+export interface RgisProjectDoc {
+  format: number
+  requires?: string[] | null
+  name: string
+  coordinate_system?: RgisCrs | null
+  crs_from_first_layer?: boolean
+  maps: RgisMap[]
+  active_map: number
+  tables?: RgisTable[]
+  next_table_id?: number
+  gp_history?: unknown[]
+  layouts?: unknown[]
+  folders?: string[]
+  styles?: unknown[]
+  ramps?: unknown[]
+  tasks?: unknown[]
+  gp_env?: { extent: unknown | null; cell_size: number | null }
+  models?: unknown[]
+  workspaces?: unknown[]
+  link_views?: boolean
+  jobs?: unknown[]
+  offline_areas?: unknown[]
+  reports?: unknown[]
+  presentations?: unknown[]
+  notebooks?: unknown[]
+  dl_models?: unknown[]
+  shared?: unknown[]
+  data_stores?: unknown[]
+}
+
+// ---- 坐标 / 相机换算 ----
+
+const EARTH_HALF_CIRCUMFERENCE = 20037508.342789244
+const EARTH_RADIUS = 6378137
+const EQUATOR_RES_Z0 = 156543.03392804097
+
+export function lngLatToMercator(lng: number, lat: number): RgisCoord {
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat))
+  const x = (lng * EARTH_HALF_CIRCUMFERENCE) / 180
+  const rad = (clampedLat * Math.PI) / 180
+  const y = Math.log(Math.tan(Math.PI / 4 + rad / 2)) * EARTH_RADIUS
+  return { x, y }
+}
+
+export function mercatorToLngLat(x: number, y: number): [number, number] {
+  const lng = (x / EARTH_HALF_CIRCUMFERENCE) * 180
+  const lat = ((2 * Math.atan(Math.exp(y / EARTH_RADIUS)) - Math.PI / 2) * 180) / Math.PI
+  return [
+    Math.max(-180, Math.min(180, lng)),
+    Math.max(-85.05112878, Math.min(85.05112878, lat)),
+  ]
+}
+
+export function cameraToNavigate(
+  camera: RgisCamera | undefined | null,
+  projection?: string,
+): { lng: number; lat: number; zoom: number } | null {
+  if (!camera?.center) return null
+  const { x, y } = camera.center
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+  const isLonLat = projection === 'LonLat' || projection === 'Equirectangular'
+  const [lng, lat] = isLonLat && Math.abs(x) <= 180 && Math.abs(y) <= 90
+    ? [x, y]
+    : mercatorToLngLat(x, y)
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null
+  const res = Number(camera.res)
+  let zoom = 5
+  if (Number.isFinite(res) && res > 0) {
+    const cosLat = Math.max(0.05, Math.cos((lat * Math.PI) / 180))
+    const rawZoom = Math.log2((EQUATOR_RES_Z0 * cosLat) / res)
+    if (Number.isFinite(rawZoom)) zoom = Math.max(0, Math.min(22, Number(rawZoom.toFixed(2))))
+  }
+  return { lng, lat, zoom }
+}
+
+export function bboxToCamera(
+  bbox: BBox | null,
+  viewport?: { lng: number; lat: number; zoom?: number } | null,
+): RgisCamera {
+  if (viewport && Number.isFinite(viewport.lng) && Number.isFinite(viewport.lat)) {
+    const center = lngLatToMercator(viewport.lng, viewport.lat)
+    const zoom = Number.isFinite(viewport.zoom) ? Math.max(0, Math.min(22, Number(viewport.zoom))) : 10
+    const cosLat = Math.max(0.05, Math.cos((viewport.lat * Math.PI) / 180))
+    const res = (EQUATOR_RES_Z0 * cosLat) / 2 ** zoom
+    return { center, res, bearing: 0, pitch: 0 }
+  }
+  if (bbox && bbox.length >= 4 && bbox.slice(0, 4).every(Number.isFinite)) {
+    const [w, s, e, n] = bbox as [number, number, number, number]
+    const cx = (w + e) / 2
+    const cy = (s + n) / 2
+    const center = lngLatToMercator(cx, cy)
+    const sw = lngLatToMercator(w, s)
+    const ne = lngLatToMercator(e, n)
+    const span = Math.max(Math.abs(ne.x - sw.x), Math.abs(ne.y - sw.y), 1000)
+    const res = Math.max(1, span / 800)
+    return { center, res, bearing: 0, pitch: 0 }
+  }
+  const center = lngLatToMercator(104, 35)
+  return { center, res: 8000, bearing: 0, pitch: 0 }
+}
+
+// ---- 颜色与色带映射 ----
+
+export function hexToRgba(hex: string | undefined, alpha = 255): [number, number, number, number] {
+  const clean = (hex ?? '').trim().replace(/^#/, '')
+  const full = clean.length === 3
+    ? clean.split('').map((c) => c + c).join('')
+    : clean.length >= 6 ? clean.slice(0, 6) : ''
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return [59, 130, 246, Math.max(0, Math.min(255, Math.round(alpha)))]
+  const r = parseInt(full.slice(0, 2), 16)
+  const g = parseInt(full.slice(2, 4), 16)
+  const b = parseInt(full.slice(4, 6), 16)
+  return [r, g, b, Math.max(0, Math.min(255, Math.round(alpha)))]
+}
+
+export function rgbaToHex(rgba: unknown, fallback = '#3b82f6'): string {
+  if (typeof rgba === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(rgba.trim())) return rgba.trim().slice(0, 7)
+  if (Array.isArray(rgba) && rgba.length >= 3) {
+    const [r, g, b] = rgba.map((v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0))))
+    const hex = (n: number): string => n.toString(16).padStart(2, '0')
+    return `#${hex(r!)}${hex(g!)}${hex(b!)}`
+  }
+  return fallback
+}
+
+function shadeRgba(c: [number, number, number, number], factor: number): [number, number, number, number] {
+  return [
+    Math.max(0, Math.min(255, Math.round(c[0] * factor))),
+    Math.max(0, Math.min(255, Math.round(c[1] * factor))),
+    Math.max(0, Math.min(255, Math.round(c[2] * factor))),
+    255,
+  ]
+}
+
+const RAMP_TO_RGIS: Record<string, string> = {
+  blues: 'Blues',
+  greens: 'Greens',
+  oranges: 'Oranges',
+  reds: 'Reds',
+  purples: 'Purples',
+  viridis: 'Viridis',
+  spectral: 'Spectral',
+  set2: 'Set2',
+}
+
+const RAMP_FROM_RGIS: Record<string, string> = {
+  blues: 'blues',
+  greens: 'greens',
+  oranges: 'oranges',
+  reds: 'reds',
+  purples: 'purples',
+  viridis: 'viridis',
+  spectral: 'spectral',
+  set2: 'set2',
+  ember: 'reds',
+  inferno: 'reds',
+  plasma: 'purples',
+}
+
+const METHOD_TO_RGIS: Record<ClassifyMethod, string> = {
+  jenks: 'NaturalBreaks',
+  quantile: 'Quantile',
+  equal: 'EqualInterval',
+  manual: 'Manual',
+  category: 'Manual',
+}
+
+function methodFromRgis(raw: string | undefined): ClassifyMethod {
+  switch ((raw ?? '').toLowerCase()) {
+    case 'naturalbreaks':
+    case 'natural_breaks':
+    case 'jenks':
+      return 'jenks'
+    case 'quantile':
+      return 'quantile'
+    case 'equalinterval':
+    case 'equal_interval':
+      return 'equal'
+    default:
+      return 'manual'
+  }
+}
+
+function makeRgisSymbol(
+  geomType: RgisGeometryType,
+  fillHex: string,
+  strokeHex?: string,
+  pointRadius?: number,
+  strokeWidth?: number,
+): RgisSymbol {
+  const base = hexToRgba(fillHex, 255)
+  if (geomType === 'Point') {
+    const stroke = strokeHex ? hexToRgba(strokeHex, 255) : ([255, 255, 255, 255] as [number, number, number, number])
+    return {
+      fill: base,
+      stroke,
+      stroke_width: strokeWidth ?? 1.0,
+      size: pointRadius != null ? Math.max(1, pointRadius * 2) : 10.0,
+      marker: 'Circle',
+    }
+  }
+  if (geomType === 'Polyline') {
+    const stroke = hexToRgba(strokeHex ?? fillHex, 255)
+    return {
+      fill: stroke,
+      stroke,
+      stroke_width: strokeWidth ?? 2.0,
+      size: 0.0,
+      marker: 'Circle',
+    }
+  }
+  const stroke = strokeHex ? hexToRgba(strokeHex, 255) : shadeRgba(base, 0.65)
+  return {
+    fill: [base[0], base[1], base[2], 180],
+    stroke,
+    stroke_width: strokeWidth ?? 1.0,
+    size: 0.0,
+    marker: 'Circle',
+  }
+}
+
+function symbolShownHex(sym: RgisSymbol | undefined, geomType: RgisGeometryType, fallback: string): string {
+  if (!sym) return fallback
+  if (geomType === 'Polyline') return rgbaToHex(sym.stroke, fallback)
+  const alpha = Array.isArray(sym.fill) ? Number(sym.fill[3] ?? 255) : 255
+  return alpha === 0 ? rgbaToHex(sym.stroke, fallback) : rgbaToHex(sym.fill, fallback)
+}
+
+// ---- CRS / 几何 / 字段 / 值转换 ----
+
+function isMercatorCrs(crs: RgisCrs | null | undefined): boolean {
+  if (!crs) return false
+  if (crs === 'WebMercator') return true
+  if (typeof crs === 'object' && 'Epsg' in crs && crs.Epsg === 3857) return true
+  return false
+}
+
+function isLonLatCrs(crs: RgisCrs | null | undefined): boolean {
+  if (!crs) return true
+  if (crs === 'LonLat') return true
+  if (typeof crs === 'object' && 'Epsg' in crs && (crs.Epsg === 4326 || crs.Epsg === 4490)) return true
+  return false
+}
+
+function coordToPosition(c: RgisCoord, mercator: boolean): Position | null {
+  if (!c || !Number.isFinite(c.x) || !Number.isFinite(c.y)) return null
+  if (mercator) return mercatorToLngLat(c.x, c.y)
+  return [c.x, c.y]
+}
+
+function ensureClosedRing(ring: Position[]): Position[] {
+  if (ring.length < 3) return ring
+  const first = ring[0]!
+  const last = ring[ring.length - 1]!
+  if (first[0] === last[0] && first[1] === last[1]) return ring
+  return [...ring, [first[0]!, first[1]!]]
+}
+
+export function rgisGeometryToGeoJson(
+  geom: RgisGeometry | null | undefined,
+  crs?: RgisCrs | null,
+): Geometry | null {
+  if (!geom || typeof geom !== 'object') return null
+  const mercator = isMercatorCrs(crs)
+  if ('Point' in geom && geom.Point) {
+    const pos = coordToPosition(geom.Point, mercator)
+    return pos ? { type: 'Point', coordinates: pos } : null
+  }
+  if ('MultiPoint' in geom && Array.isArray(geom.MultiPoint)) {
+    const coords = geom.MultiPoint.map((c) => coordToPosition(c, mercator)).filter((p): p is Position => p !== null)
+    return coords.length > 0 ? { type: 'MultiPoint', coordinates: coords } : null
+  }
+  if ('Line' in geom && Array.isArray(geom.Line)) {
+    const parts = geom.Line
+      .map((part) => part.map((c) => coordToPosition(c, mercator)).filter((p): p is Position => p !== null))
+      .filter((p) => p.length >= 2)
+    if (parts.length === 0) return null
+    if (parts.length === 1) return { type: 'LineString', coordinates: parts[0]! }
+    return { type: 'MultiLineString', coordinates: parts }
+  }
+  if ('Polygon' in geom && Array.isArray(geom.Polygon)) {
+    const polys = geom.Polygon
+      .map((poly) =>
+        poly
+          .map((ring) => {
+            const pts = ring.map((c) => coordToPosition(c, mercator)).filter((p): p is Position => p !== null)
+            return pts.length >= 3 ? ensureClosedRing(pts) : null
+          })
+          .filter((r): r is Position[] => r !== null),
+      )
+      .filter((p) => p.length > 0)
+    if (polys.length === 0) return null
+    if (polys.length === 1) return { type: 'Polygon', coordinates: polys[0]! }
+    return { type: 'MultiPolygon', coordinates: polys }
+  }
+  return null
+}
+
+function posToCoord(pos: Position): RgisCoord {
+  return { x: Number(pos[0] ?? 0), y: Number(pos[1] ?? 0) }
+}
+
+export function geoJsonToRgisGeometry(geom: Geometry | null | undefined): {
+  family: RgisGeometryType
+  geometry: RgisGeometry | null
+} {
+  if (!geom) return { family: 'None', geometry: null }
+  switch (geom.type) {
+    case 'Point':
+      return { family: 'Point', geometry: { Point: posToCoord(geom.coordinates) } }
+    case 'MultiPoint':
+      return { family: 'Point', geometry: { MultiPoint: geom.coordinates.map(posToCoord) } }
+    case 'LineString':
+      return { family: 'Polyline', geometry: { Line: [geom.coordinates.map(posToCoord)] } }
+    case 'MultiLineString':
+      return { family: 'Polyline', geometry: { Line: geom.coordinates.map((l) => l.map(posToCoord)) } }
+    case 'Polygon':
+      return { family: 'Polygon', geometry: { Polygon: [geom.coordinates.map((r) => r.map(posToCoord))] } }
+    case 'MultiPolygon':
+      return { family: 'Polygon', geometry: { Polygon: geom.coordinates.map((p) => p.map((r) => r.map(posToCoord))) } }
+    default:
+      return { family: 'None', geometry: null }
+  }
+}
+
+export function rgisValueToJs(val: unknown): unknown {
+  if (val == null || val === 'Null') return null
+  if (typeof val !== 'object') return val
+  const rec = val as Record<string, unknown>
+  if ('Int' in rec) return rec.Int
+  if ('Float' in rec) return rec.Float
+  if ('Text' in rec) return rec.Text
+  if ('Bool' in rec) return rec.Bool
+  if ('Date' in rec) {
+    const d = rec.Date
+    if (typeof d === 'string') return d
+    if (d && typeof d === 'object') {
+      const o = d as { year?: number; month?: number; day?: number }
+      if (o.year != null && o.month != null && o.day != null) {
+        return `${String(o.year).padStart(4, '0')}-${String(o.month).padStart(2, '0')}-${String(o.day).padStart(2, '0')}`
+      }
+    }
+    return JSON.stringify(d)
+  }
+  if ('DateTime' in rec) {
+    return typeof rec.DateTime === 'string' ? rec.DateTime : JSON.stringify(rec.DateTime)
+  }
+  return JSON.stringify(val)
+}
+
+function inferFields(features: Feature[]): RgisField[] {
+  const order: string[] = []
+  const types = new Map<string, Set<string>>()
+  for (const f of features) {
+    const props = f.properties ?? {}
+    for (const [k, v] of Object.entries(props)) {
+      if (!types.has(k)) {
+        types.set(k, new Set())
+        order.push(k)
+      }
+      if (v == null) continue
+      const set = types.get(k)!
+      if (typeof v === 'boolean') set.add('bool')
+      else if (typeof v === 'number' && Number.isFinite(v)) set.add(Number.isInteger(v) ? 'int' : 'float')
+      else set.add('text')
+    }
+  }
+  return order.map((name) => {
+    const set = types.get(name)!
+    let ty: RgisFieldType = 'Text'
+    if (set.size === 1 && set.has('bool')) ty = 'Boolean'
+    else if (set.size === 1 && set.has('int')) ty = 'Integer'
+    else if (set.size > 0 && [...set].every((t) => t === 'int' || t === 'float')) ty = 'Double'
+    return { name, ty, alias: null }
+  })
+}
+
+function jsToRgisValue(val: unknown, ty: RgisFieldType): RgisValue {
+  if (val == null) return 'Null'
+  if (ty === 'Boolean') return typeof val === 'boolean' ? { Bool: val } : { Bool: Boolean(val) }
+  if (ty === 'Integer') {
+    const n = typeof val === 'number' ? val : Number(val)
+    return Number.isFinite(n) ? { Int: Math.trunc(n) } : 'Null'
+  }
+  if (ty === 'Double') {
+    const n = typeof val === 'number' ? val : Number(val)
+    return Number.isFinite(n) ? { Float: n } : 'Null'
+  }
+  if (typeof val === 'string') return { Text: val }
+  if (typeof val === 'number' || typeof val === 'boolean') return { Text: String(val) }
+  return { Text: JSON.stringify(val) }
+}
+
+// ---- 安全与脱敏 ----
+
+const SECRET_QUERY_KEYS = new Set([
+  'tk', 'key', 'apikey', 'api_key', 'token', 'access_token', 'password', 'pwd', 'secret', 'signature', 'sig',
+])
+
+/** 剥离瓦片服务 URL 中的私有密钥参数与 Basic Auth，防止导出 .rgis 时泄露凭据。 */
+export function sanitizeTileUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return ''
+  try {
+    // 保护模板占位 {z}/{x}/{y}/{bbox-epsg-3857} 不被 URL 编码破坏
+    const placeholders: string[] = []
+    const masked = trimmed.replace(/\{[^}]+\}/g, (m) => {
+      const idx = placeholders.push(m) - 1
+      return `__RGIS_PH_${idx}__`
+    })
+    const u = new URL(masked)
+    u.username = ''
+    u.password = ''
+    for (const k of [...u.searchParams.keys()]) {
+      if (SECRET_QUERY_KEYS.has(k.toLowerCase())) {
+        u.searchParams.delete(k)
+      }
+    }
+    let out = u.toString()
+    placeholders.forEach((ph, idx) => {
+      out = out.replace(`__RGIS_PH_${idx}__`, ph)
+    })
+    return out
+  } catch {
+    return trimmed.replace(/([?&])(tk|key|apikey|api_key|token|access_token|password|secret)=[^&]*/gi, '$1')
+  }
+}
+
+/** 校验并解析本地外部数据相对路径，严防 ../ 越界读取工程目录外的文件。 */
+export function resolveSafeExternalPath(baseDir: string, relOrAbs: string): string | null {
+  const cleaned = relOrAbs.trim()
+  if (!cleaned || /^https?:\/\//i.test(cleaned)) return null
+  if (isAbsolute(cleaned) || /^[a-zA-Z]:[\\/]/.test(cleaned)) return null
+  const root = resolvePath(baseDir)
+  const target = resolvePath(root, cleaned)
+  const rel = relative(root, target)
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null
+  return target
+}
+
+// ---- 格式头校验 ----
+
+export function checkRgisHeader(doc: Record<string, unknown>, strictCapabilities = true): void {
+  const rawFmt = doc.format
+  if (rawFmt !== undefined) {
+    if (typeof rawFmt !== 'number' || !Number.isInteger(rawFmt) || rawFmt < 0) {
+      throw new Error('无效的 .rgis 文件：format 字段必须为非负整数')
+    }
+    if (rawFmt > RGIS_READ_FORMAT) {
+      throw new Error(`该 .rgis 工程由更新版本的 RustGIS 保存（format ${rawFmt}），当前最高支持 format ${RGIS_READ_FORMAT}`)
+    }
+  }
+  const req = doc.requires
+  if (req != null) {
+    if (!Array.isArray(req) || !req.every((x) => typeof x === 'string')) {
+      throw new Error('无效的 .rgis 文件：requires 字段必须为字符串数组')
+    }
+    if (strictCapabilities) {
+      const unknown = [...new Set(req.filter((cap) => !SUPPORTED_RGIS_CAPABILITIES.has(cap)))]
+      if (unknown.length > 0) {
+        throw new Error(`该 .rgis 工程依赖未知扩展能力（${unknown.join('、')}），为防数据丢失已拒绝打开`)
+      }
+    }
+  }
+  if (!Array.isArray(doc.maps)) {
+    throw new Error('无效的 .rgis 文件：缺少 maps 数组')
+  }
+}
+
+// ---- 导入（.rgis / .rgisx / .rgispkg → DSH-iMap 结构） ----
+
+export interface RgisImportOptions {
+  /** 工程文件所在宿主机目录（用于解析本地相对路径流式图层）。 */
+  baseDir?: string
+  /** 指定导入哪一张地图（默认取 active_map）。 */
+  mapIndex?: number
+  /** 按地图名称选择导入的地图。 */
+  mapName?: string
+  /** 是否严格校验 requires 能力列表（默认 true）。 */
+  strictCapabilities?: boolean
+  /** 高德 Key（仅当工程含无坐标表需空间化时使用）。 */
+  amapKey?: string
+}
+
+export interface ParsedRgisLayer {
+  name: string
+  geojson: FeatureCollection
+  visible: boolean
+  color: string
+  fillColor?: string
+  pointRadius?: number
+  pointStrokeWidth?: number
+  thematic?: ThematicSpec
+}
+
+export interface ParsedRgisProject {
+  projectName: string
+  mapName: string
+  format: number
+  layers: ParsedRgisLayer[]
+  overlayServices: Omit<OverlayService, 'id'>[]
+  navigate: { lng: number; lat: number; zoom: number } | null
+  tableCount: number
+  notices: string[]
+}
+
+function isZipBuffer(buf: Uint8Array): boolean {
+  return buf.byteLength >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04
+}
+
+/** 将 RustGIS Renderer 转为 DSH-iMap 图层样式与专题配色。 */
+function applyRgisRenderer(
+  renderer: RgisRenderer | undefined,
+  geomType: RgisGeometryType,
+  fc: FeatureCollection,
+  colorIndex: number,
+  notices: string[],
+  layerName: string,
+): Pick<ParsedRgisLayer, 'color' | 'fillColor' | 'pointRadius' | 'pointStrokeWidth' | 'thematic'> {
+  const fallback = RESULT_COLORS[colorIndex % RESULT_COLORS.length]!
+  if (!renderer || typeof renderer !== 'object') return { color: fallback }
+
+  if ('Single' in renderer && renderer.Single) {
+    const sym = renderer.Single
+    const mainHex = symbolShownHex(sym, geomType, fallback)
+    const strokeHex = rgbaToHex(sym.stroke, mainHex)
+    const out: Pick<ParsedRgisLayer, 'color' | 'fillColor' | 'pointRadius' | 'pointStrokeWidth'> = {
+      color: geomType === 'Polyline' ? strokeHex : mainHex,
+    }
+    if (geomType !== 'Polyline') out.fillColor = mainHex
+    if (geomType === 'Point' && Number.isFinite(sym.size) && sym.size > 0) {
+      out.pointRadius = Math.max(1, Number((sym.size / 2).toFixed(2)))
+    }
+    if (Number.isFinite(sym.stroke_width) && sym.stroke_width > 0) {
+      out.pointStrokeWidth = Number(sym.stroke_width.toFixed(2))
+    }
+    return out
+  }
+
+  if ('Graduated' in renderer && renderer.Graduated) {
+    const g = renderer.Graduated
+    const symbols = Array.isArray(g.symbols) ? g.symbols : []
+    const colors = symbols.map((s) => symbolShownHex(s, geomType, fallback))
+    const rawBreaks = Array.isArray(g.breaks) ? g.breaks.filter(Number.isFinite) : []
+    // RustGIS breaks 有 k 个上界，DSH-iMap ThematicSpec.breaks 存 k-1 个内部分界点
+    const internalBreaks = colors.length > 1
+      ? rawBreaks.slice(0, colors.length - 1)
+      : []
+    let missing = 0
+    for (const f of fc.features) {
+      if (!Number.isFinite(numericValue(f.properties?.[g.field]))) missing++
+    }
+    const method = methodFromRgis(g.method)
+    if (method === 'manual' && g.method && !['Manual', 'manual'].includes(g.method)) {
+      notices.push(`图层「${layerName}」的分级方法 ${g.method} 已按自定义断点（manual）无损保留`)
+    }
+    const ramp = RAMP_FROM_RGIS[(g.ramp ?? '').toLowerCase()] ?? 'blues'
+    const firstSym = symbols[0]
+    const thematic: ThematicSpec = {
+      field: g.field,
+      method,
+      colors: colors.length > 0 ? colors : [fallback],
+      breaks: internalBreaks,
+      missing,
+      ramp,
+    }
+    return {
+      color: colors[Math.floor(colors.length / 2)] ?? fallback,
+      ...(geomType === 'Point' && firstSym?.size ? { pointRadius: Math.max(1, Number((firstSym.size / 2).toFixed(2))) } : {}),
+      ...(firstSym?.stroke_width ? { pointStrokeWidth: Number(firstSym.stroke_width.toFixed(2)) } : {}),
+      thematic,
+    }
+  }
+
+  if ('Unique' in renderer && renderer.Unique) {
+    const u = renderer.Unique
+    const entries = Array.isArray(u.classes) ? u.classes : []
+    const categories: string[] = []
+    const colors: string[] = []
+    for (const entry of entries) {
+      if (!Array.isArray(entry) || entry.length < 2) continue
+      categories.push(String(entry[0]))
+      colors.push(symbolShownHex(entry[1], geomType, fallback))
+    }
+    let missing = 0
+    for (const f of fc.features) {
+      const v = f.properties?.[u.field]
+      if (v == null || v === '') missing++
+    }
+    const ramp = RAMP_FROM_RGIS[(u.ramp ?? '').toLowerCase()] ?? 'set2'
+    const thematic: ThematicSpec = {
+      field: u.field,
+      method: 'category',
+      colors: colors.length > 0 ? colors : [fallback],
+      breaks: [],
+      categories,
+      missing,
+      ramp,
+    }
+    return {
+      color: colors[0] ?? fallback,
+      thematic,
+    }
+  }
+
+  if ('Proportional' in renderer && renderer.Proportional) {
+    const p = renderer.Proportional
+    const mainHex = symbolShownHex(p.base, geomType, fallback)
+    const avgRadius = Number((((p.min_size + p.max_size) / 2) / 2).toFixed(2))
+    notices.push(`图层「${layerName}」的连续比例符号（Proportional）已降级为单色样式`)
+    return {
+      color: mainHex,
+      fillColor: mainHex,
+      pointRadius: Math.max(2, avgRadius || 5),
+    }
+  }
+
+  return { color: fallback }
+}
+
+/** 从 ZIP 包内或本地目录加载外部引用的矢量/CSV 文件。 */
+async function loadExternalLayerSource(
+  sourcePath: string,
+  zipFiles: Record<string, Uint8Array> | null,
+  baseDir: string | undefined,
+  amapKey: string,
+  notices: string[],
+  layerName: string,
+): Promise<FeatureCollection | null> {
+  const norm = sourcePath.replace(/\\/g, '/').replace(/^\.\//, '')
+  if (zipFiles) {
+    const entryKey = Object.keys(zipFiles).find((k) => k === norm || k.endsWith(`/${norm}`))
+    if (entryKey && zipFiles[entryKey]) {
+      const bytes = zipFiles[entryKey]!
+      const ext = entryKey.toLowerCase().match(/\.(geojson|json|csv|shp|zip)$/)?.[1]
+      if (ext === 'geojson' || ext === 'json') {
+        return normalizeFC(JSON.parse(stripBom(strFromU8(bytes))) as never)
+      }
+      if (ext === 'csv') {
+        const csvRes = await loadCsvTextAsync(strFromU8(bytes), { amapKey })
+        return normalizeFC(csvRes.geojson as never)
+      }
+      if (ext === 'shp' || ext === 'zip') {
+        return normalizeFC(await parseShapefileBuffer(Buffer.from(bytes), ext) as never)
+      }
+      // 其余 GDAL 矢量格式（.gpkg / .fgb / .parquet）落临时文件再交 loadDataset
+      const tmp = await mkdtemp(join(tmpdir(), 'dsh-imap-rgispkg-'))
+      try {
+        const tmpFile = join(tmp, basename(entryKey))
+        await writeFile(tmpFile, bytes)
+        const ds = await loadDataset(tmpFile, { amapKey })
+        return normalizeFC(ds.geojson as never)
+      } finally {
+        await rm(tmp, { recursive: true, force: true }).catch(() => {})
+      }
+    }
+  }
+  if (baseDir) {
+    const safePath = resolveSafeExternalPath(baseDir, sourcePath)
+    if (!safePath) {
+      notices.push(`图层「${layerName}」引用的外部路径「${sourcePath}」越出工程目录或不可达，已跳过外部读取`)
+      return null
+    }
+    if (!existsSync(safePath)) {
+      notices.push(`图层「${layerName}」引用的外部文件不存在：${sourcePath}`)
+      return null
+    }
+    const ds = await loadDataset(safePath, { amapKey })
+    return normalizeFC(ds.geojson as never)
+  }
+  notices.push(`图层「${layerName}」为外部流式路径（${sourcePath}），请通过本地打开或 .rgispkg 离线包加载完整数据`)
+  return null
+}
+
+/** 解析 .rgis / .rgisx / .rgispkg 内容为标准化的 DSH-iMap 导入结构。 */
+export async function parseRgisProject(
+  input: Uint8Array | Buffer | string,
+  opts: RgisImportOptions = {},
+): Promise<ParsedRgisProject> {
+  const rawBytes = typeof input === 'string' ? strToU8(input) : new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+  if (rawBytes.byteLength > RGIS_MAX_BYTES) {
+    throw new Error(`工程文件过大（超过 ${Math.round(RGIS_MAX_BYTES / 1024 / 1024)} MiB 上限）`)
+  }
+
+  let jsonText = ''
+  let zipFiles: Record<string, Uint8Array> | null = null
+  if (isZipBuffer(rawBytes)) {
+    zipFiles = unzipSync(rawBytes)
+    const rgisEntry = Object.keys(zipFiles).find((k) => /\.(rgis|rgisx)$/i.test(k) && !k.startsWith('__MACOSX/'))
+    if (!rgisEntry || !zipFiles[rgisEntry]) {
+      throw new Error('无效的 .rgispkg 离线包：压缩包内未找到 .rgis 工程文件')
+    }
+    jsonText = stripBom(strFromU8(zipFiles[rgisEntry]!))
+  } else {
+    jsonText = stripBom(typeof input === 'string' ? input : strFromU8(rawBytes))
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(jsonText)
+  } catch (err) {
+    throw new Error(`解析 .rgis JSON 失败：${err instanceof Error ? err.message : String(err)}`)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('无效的 .rgis 文件：根节点必须为 JSON 对象')
+  }
+
+  const doc = parsed as Record<string, unknown>
+  checkRgisHeader(doc, opts.strictCapabilities !== false)
+
+  const project = doc as unknown as RgisProjectDoc
+  const maps = Array.isArray(project.maps) ? project.maps : []
+  const notices: string[] = []
+  let mapIdx = typeof project.active_map === 'number' && project.active_map >= 0 && project.active_map < maps.length
+    ? project.active_map
+    : 0
+  if (typeof opts.mapName === 'string' && opts.mapName.trim()) {
+    const found = maps.findIndex((m) => m?.name === opts.mapName!.trim())
+    if (found >= 0) mapIdx = found
+    else notices.push(`工程中未找到名为「${opts.mapName}」的地图，已改为加载当前激活地图`)
+  } else if (typeof opts.mapIndex === 'number' && opts.mapIndex >= 0 && opts.mapIndex < maps.length) {
+    mapIdx = opts.mapIndex
+  }
+  if (maps.length > 1) {
+    notices.push(`工程包含 ${maps.length} 张地图，本次加载「${maps[mapIdx]?.name || `Map ${mapIdx + 1}`}」`)
+  }
+
+  const targetMap = maps[mapIdx] ?? { name: 'Map', layers: [] }
+  const rgisLayers = Array.isArray(targetMap.layers) ? targetMap.layers : []
+  // 关键：RustGIS index 0 在最顶层；DSH-iMap 数组末尾在最顶层，因此反转顺序！
+  const orderedLayers = [...rgisLayers].reverse()
+  const outLayers: ParsedRgisLayer[] = []
+
+  for (let i = 0; i < orderedLayers.length; i++) {
+    const rl = orderedLayers[i]
+    if (!rl || typeof rl !== 'object') continue
+    const layerName = (typeof rl.name === 'string' && rl.name.trim()) ? rl.name.trim() : `图层 ${i + 1}`
+    const ds = rl.dataset
+    const crs = ds?.held_in ?? ds?.crs ?? null
+    const externalPath =
+      (typeof rl.source === 'string' ? rl.source : rl.source && typeof rl.source === 'object' ? rl.source.path : undefined)
+      ?? (typeof ds?.source === 'string' ? ds.source : undefined)
+
+    let fc: FeatureCollection = { type: 'FeatureCollection', features: [] }
+    const rawFeats = Array.isArray(ds?.features) ? ds.features : []
+    if (rawFeats.length > 0) {
+      if (!isLonLatCrs(crs) && !isMercatorCrs(crs)) {
+        notices.push(`图层「${layerName}」声明了自定义投影坐标（${JSON.stringify(crs)}），未配置重投影参数，坐标已原样保留`)
+      }
+      const fields = Array.isArray(ds.fields) ? ds.fields : []
+      const features: Feature[] = []
+      for (const rf of rawFeats) {
+        if (!rf || typeof rf !== 'object') continue
+        const geom = rgisGeometryToGeoJson(rf.geometry, crs)
+        if (!geom) continue
+        const properties: Record<string, unknown> = {}
+        const attrs = Array.isArray(rf.attrs) ? rf.attrs : []
+        for (let fi = 0; fi < fields.length; fi++) {
+          const fname = fields[fi]?.name
+          if (!fname) continue
+          properties[fname] = rgisValueToJs(attrs[fi])
+        }
+        features.push({
+          type: 'Feature',
+          ...(rf.id != null ? { id: rf.id } : {}),
+          geometry: geom,
+          properties,
+        })
+      }
+      fc = { type: 'FeatureCollection', features }
+    } else if (externalPath) {
+      const extFc = await loadExternalLayerSource(
+        externalPath,
+        zipFiles,
+        opts.baseDir,
+        opts.amapKey ?? '',
+        notices,
+        layerName,
+      )
+      if (extFc) fc = extFc
+    }
+
+    if (fc.features.length === 0 && !externalPath) continue
+    const geomType: RgisGeometryType = ds?.geometry_type ?? 'Point'
+    const style = applyRgisRenderer(rl.renderer, geomType, fc, i, notices, layerName)
+    outLayers.push({
+      name: layerName,
+      geojson: fc,
+      visible: rl.visible !== false,
+      ...style,
+    })
+  }
+
+  // 解析叠加瓦片服务（过滤非法/无 URL 条目）
+  const overlayServices: Omit<OverlayService, 'id'>[] = []
+  const rgisTiles = Array.isArray(targetMap.tiles) ? targetMap.tiles : []
+  for (const tile of rgisTiles) {
+    if (!tile || typeof tile.url !== 'string' || !/^https?:\/\//i.test(tile.url.trim())) continue
+    const rawKind = (tile.kind ?? 'raster').toLowerCase()
+    const kind: OverlayService['kind'] = rawKind === 'wms' ? 'wms' : rawKind === 'wmts' ? 'wmts' : 'xyz'
+    overlayServices.push({
+      name: (typeof tile.name === 'string' && tile.name.trim()) ? tile.name.trim() : 'RustGIS Tile',
+      kind,
+      url: tile.url.trim(),
+      ...(typeof tile.tile_size === 'number' && tile.tile_size >= 128 && tile.tile_size <= 512
+        ? { tileSize: tile.tile_size }
+        : {}),
+      visible: tile.visible !== false,
+    })
+  }
+
+  // 独立无几何表提示
+  const tables = Array.isArray(project.tables) ? project.tables : []
+  if (tables.length > 0) {
+    notices.push(`工程含 ${tables.length} 张独立属性表（tables），无空间几何未直接绘制到地图`)
+  }
+
+  // 相机转换
+  const navigate = cameraToNavigate(targetMap.camera, targetMap.projection)
+
+  return {
+    projectName: (typeof project.name === 'string' && project.name.trim()) ? project.name.trim() : 'RustGIS Project',
+    mapName: (typeof targetMap.name === 'string' && targetMap.name.trim()) ? targetMap.name.trim() : 'Map',
+    format: typeof project.format === 'number' ? project.format : 1,
+    layers: outLayers,
+    overlayServices,
+    navigate,
+    tableCount: tables.length,
+    notices,
+  }
+}
+
+// ---- 导出（DSH-iMap WebgisState → .rgis / .rgispkg） ----
+
+/**
+ * 是否需要自动升级为 .rgispkg 离线包：
+ * 当会话内存在未物化（materialized === false）且总行数超过 10 万的 DuckDB 大图层时返回 true。
+ */
+export function shouldExportAsRgisPkg(layers: readonly GisLayer[]): boolean {
+  return layers.some((l) => l.materialized === false && (l.totalCount ?? l.featureCount) > RGIS_EMBED_LIMIT)
+}
+
+export interface RgisExportOptions {
+  projectName?: string
+  mapName?: string
+  /** auto=存在 >10万行未物化 DuckDB 大图层时自动升级 .rgispkg，否则输出单文件 .rgis。 */
+  format?: 'auto' | 'rgis' | 'rgispkg'
+  /** 客户端当前地图视口（优先级高于图层合围推算）。 */
+  viewport?: { lng: number; lat: number; zoom?: number } | null
+  /** 需要写入 map.tiles 的自定义叠加服务列表（自动脱敏密钥）。 */
+  overlayServices?: OverlayService[]
+  /** 可选传入 DuckDB 引擎（便于测试与物化）。 */
+  duckEngine?: DuckDbEngine
+}
+
+export interface SerializedRgisProject {
+  format: 'rgis' | 'rgispkg'
+  projectName: string
+  rgisJson: string
+  pkgBytes?: Uint8Array
+  layerCount: number
+  tableCount: number
+  notices: string[]
+}
+
+/** 从 DuckDB 内存表全量物化为 FeatureCollection（仅用于 ≤ 10 万行表）。 */
+async function materializeDuckLayer(layer: GisLayer, engine: DuckDbEngine): Promise<FeatureCollection | null> {
+  if (!layer.duckTable) return null
+  try {
+    if (layer.duckCoords) {
+      const rows = await engine.run(`SELECT * FROM ${layer.duckTable}`)
+      return rowsToGeoJSON(rows, layer.duckCoords.lon, layer.duckCoords.lat)
+    }
+    if (layer.duckGeom) {
+      const desc = await engine.describe(layer.duckTable)
+      const attrCols = desc
+        .map((c) => c.name)
+        .filter((c) => c !== layer.duckGeom!.column && c !== DUCK_RID)
+      const gExpr = buildGeomExpr(layer.duckGeom.column, layer.duckGeom.format, layer.duckGeom.sourceCrs)
+      const selectCols = [...attrCols.map(quoteIdent), `ST_AsGeoJSON(${gExpr}) AS __geometry`].join(', ')
+      const rows = await engine.run(`SELECT ${selectCols} FROM ${layer.duckTable}`)
+      return geometryRowsToGeoJSON(rows, attrCols)
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+/** 将超 10 万行 DuckDB 大表导出为 ZIP 包内文件字节（优先 CSV，几何表用 GeoJSON）。 */
+async function exportBigDuckLayerBytes(
+  layer: GisLayer,
+  engine: DuckDbEngine,
+  safeBase: string,
+): Promise<{ relPath: string; bytes: Uint8Array } | null> {
+  if (!layer.duckTable) return null
+  const tmp = await mkdtemp(join(tmpdir(), 'dsh-imap-pkg-export-'))
+  try {
+    if (layer.duckCoords) {
+      const desc = await engine.describe(layer.duckTable)
+      const cols = desc.map((c) => c.name).filter((c) => c !== DUCK_RID).map(quoteIdent).join(', ')
+      const outPath = join(tmp, `${safeBase}.csv`).replace(/\\/g, '/')
+      await engine.exec(`COPY (SELECT ${cols} FROM ${layer.duckTable}) TO '${outPath.replace(/'/g, "''")}' (HEADER, DELIMITER ',')`)
+      const buf = await readFile(outPath)
+      return { relPath: `data/${safeBase}.csv`, bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) }
+    }
+    if (layer.duckGeom) {
+      const outPath = join(tmp, `${safeBase}.geojson`).replace(/\\/g, '/')
+      const desc = await engine.describe(layer.duckTable)
+      const attrCols = desc.map((c) => c.name).filter((c) => c !== layer.duckGeom!.column && c !== DUCK_RID)
+      const gExpr = buildGeomExpr(layer.duckGeom.column, layer.duckGeom.format, layer.duckGeom.sourceCrs)
+      const selectCols = [...attrCols.map(quoteIdent), `${gExpr} AS geom`].join(', ')
+      await engine.exec(
+        `COPY (SELECT ${selectCols} FROM ${layer.duckTable}) TO '${outPath.replace(/'/g, "''")}' WITH (FORMAT GDAL, DRIVER 'GeoJSON')`,
+      )
+      const buf = await readFile(outPath)
+      return { relPath: `data/${safeBase}.geojson`, bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) }
+    }
+  } catch {
+    return null
+  } finally {
+    await rm(tmp, { recursive: true, force: true }).catch(() => {})
+  }
+  return null
+}
+
+function layerToRgisRenderer(
+  layer: GisLayer,
+  geomType: RgisGeometryType,
+  features: Feature[],
+): RgisRenderer {
+  const th = layer.thematic
+  if (th) {
+    if (th.method === 'category' && Array.isArray(th.categories) && th.categories.length > 0) {
+      const classes: Array<[string, RgisSymbol]> = th.categories.map((cat, idx) => [
+        cat,
+        makeRgisSymbol(geomType, th.colors[idx] ?? layer.color, undefined, layer.pointRadius, layer.pointStrokeWidth),
+      ])
+      return {
+        Unique: {
+          field: th.field,
+          classes,
+          other: makeRgisSymbol(geomType, NO_DATA_COLOR, undefined, layer.pointRadius, layer.pointStrokeWidth),
+          ramp: RAMP_TO_RGIS[th.ramp] ?? 'Set2',
+        },
+      }
+    }
+    if (th.colors.length > 0) {
+      const vals = features
+        .map((f) => numericValue(f.properties?.[th.field]))
+        .filter(Number.isFinite)
+      const minVal = vals.length > 0 ? Math.min(...vals) : (th.breaks[0] ?? 0)
+      const maxVal = vals.length > 0
+        ? Math.max(...vals)
+        : (th.breaks.length > 0 ? th.breaks[th.breaks.length - 1]! : minVal)
+      // DSH-iMap 有 k-1 个分界点，RustGIS Graduated 需要 k 个每级上界
+      const rgisBreaks = [...th.breaks, Math.max(maxVal, th.breaks[th.breaks.length - 1] ?? maxVal)]
+      const symbols = th.colors.map((c) =>
+        makeRgisSymbol(geomType, c, undefined, layer.pointRadius, layer.pointStrokeWidth),
+      )
+      return {
+        Graduated: {
+          field: th.field,
+          breaks: rgisBreaks.slice(0, symbols.length),
+          symbols,
+          ramp: RAMP_TO_RGIS[th.ramp] ?? 'Blues',
+          method: METHOD_TO_RGIS[th.method] ?? 'NaturalBreaks',
+          min: minVal,
+          classes: symbols.length,
+        },
+      }
+    }
+  }
+  const fillHex = layer.fillColor ?? layer.color
+  const strokeHex = layer.fillColor ? layer.color : undefined
+  return {
+    Single: makeRgisSymbol(geomType, fillHex, strokeHex, layer.pointRadius, layer.pointStrokeWidth),
+  }
+}
+
+function buildRgisDataset(name: string, family: RgisGeometryType, features: Feature[]): RgisDataset {
+  const fields = inferFields(features)
+  const rgisFeatures: RgisFeature[] = features.map((f, idx) => {
+    const conv = geoJsonToRgisGeometry(f.geometry)
+    const attrs = fields.map((fld) => jsToRgisValue(f.properties?.[fld.name], fld.ty))
+    const rawId = typeof f.id === 'number' && Number.isInteger(f.id) && f.id >= 0 ? f.id : idx + 1
+    return {
+      id: rawId,
+      ...(conv.geometry ? { geometry: conv.geometry } : {}),
+      attrs,
+    }
+  })
+  return {
+    name,
+    geometry_type: family,
+    fields,
+    features: rgisFeatures,
+    crs: 'LonLat',
+  }
+}
+
+function unionBboxes(layers: readonly GisLayer[]): BBox | null {
+  let w = Infinity
+  let s = Infinity
+  let e = -Infinity
+  let n = -Infinity
+  let any = false
+  for (const l of layers) {
+    const bb = l.bbox ?? (l.geojson.features.length > 0 ? turfBbox(l.geojson) : null)
+    if (!bb || bb.length < 4 || !bb.slice(0, 4).every(Number.isFinite)) continue
+    if (bb[0] < w) w = bb[0]
+    if (bb[1] < s) s = bb[1]
+    if (bb[2] > e) e = bb[2]
+    if (bb[3] > n) n = bb[3]
+    any = true
+  }
+  return any ? [w, s, e, n] : null
+}
+
+function sanitizeFileSegment(raw: string, fallback: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '')
+  return cleaned.slice(0, 64) || fallback
+}
+
+/** 将当前 DSH-iMap 会话状态序列化为符合 RustGIS Format 2 的 .rgis JSON（或自动升级为 .rgispkg ZIP）。 */
+export async function serializeRgisProject(
+  state: Pick<WebgisState, 'layers' | 'navigate'>,
+  opts: RgisExportOptions = {},
+): Promise<SerializedRgisProject> {
+  const projectName = (opts.projectName ?? '').trim() || 'IMap Project'
+  const mapName = (opts.mapName ?? '').trim() || 'Map'
+  const requestedFormat = opts.format ?? 'auto'
+  const effectiveFormat: 'rgis' | 'rgispkg' = requestedFormat === 'auto'
+    ? (shouldExportAsRgisPkg(state.layers) ? 'rgispkg' : 'rgis')
+    : requestedFormat
+
+  const notices: string[] = []
+  const pkgEntries: Record<string, Uint8Array> = {}
+  const rgisLayers: RgisLayer[] = []
+  const tables: RgisTable[] = []
+  let nextLayerId = 1
+  let nextTableId = 1
+
+  // 关键：DSH-iMap 数组末尾在最顶层；RustGIS index 0 在最顶层，因此反转顺序！
+  const topToBottom = [...state.layers].reverse()
+  const engine = opts.duckEngine ?? (topToBottom.some((l) => l.duckTable) ? getDuckDb() : null)
+
+  for (const layer of topToBottom) {
+    const totalRows = layer.totalCount ?? layer.featureCount
+    const isUnmaterializedBig = layer.materialized === false && totalRows > RGIS_EMBED_LIMIT && !!layer.duckTable
+
+    // 情况 1：>10 万行未物化 DuckDB 大图层 + .rgispkg 模式 → 导出包内外部数据文件并相对路径引用
+    if (isUnmaterializedBig && effectiveFormat === 'rgispkg' && engine) {
+      const safeBase = sanitizeFileSegment(`${layer.id}_${layer.name}`, layer.id)
+      const exported = await exportBigDuckLayerBytes(layer, engine, safeBase)
+      if (exported) {
+        pkgEntries[exported.relPath] = exported.bytes
+        const familyHint: RgisGeometryType = layer.geometryTypes.some((g) => g.includes('Polygon'))
+          ? 'Polygon'
+          : layer.geometryTypes.some((g) => g.includes('Line'))
+            ? 'Polyline'
+            : 'Point'
+        rgisLayers.push({
+          id: nextLayerId++,
+          name: layer.name,
+          visible: layer.visible,
+          dataset: {
+            name: layer.name,
+            geometry_type: familyHint,
+            fields: [],
+            features: [],
+            crs: 'LonLat',
+            source: exported.relPath,
+          },
+          renderer: layerToRgisRenderer(layer, familyHint, layer.geojson.features),
+          transparency: 0,
+          expanded: true,
+          selectable: true,
+          graphics: false,
+          blend: 'Normal',
+          priority: 0,
+          geometry_rev: 0,
+          source: { path: exported.relPath },
+        })
+        notices.push(`大图层「${layer.name}」（${totalRows} 行）已完整打包至 ${exported.relPath}`)
+        continue
+      }
+      notices.push(`大图层「${layer.name}」导出全量数据失败，已回退内嵌抽样要素（${layer.geojson.features.length} / ${totalRows}）`)
+    }
+
+    // 情况 2：≤10 万行未物化 DuckDB 图层 → 全量物化写入 .rgis
+    let sourceFc = layer.geojson
+    if (layer.materialized === false && layer.duckTable && engine && totalRows <= RGIS_EMBED_LIMIT) {
+      const mat = await materializeDuckLayer(layer, engine)
+      if (mat && mat.features.length > 0) sourceFc = mat
+    } else if (isUnmaterializedBig) {
+      notices.push(`大图层「${layer.name}」为抽样导出（${sourceFc.features.length} / ${totalRows} 行）；如需完整数据请导出 .rgispkg`)
+    }
+
+    // 按几何大族分组（RustGIS 每层只能单一 geometry_type；无几何行归入 Project.tables）
+    const byFamily: Record<'Point' | 'Polyline' | 'Polygon', Feature[]> = {
+      Point: [],
+      Polyline: [],
+      Polygon: [],
+    }
+    const noGeom: Feature[] = []
+    for (const f of sourceFc.features) {
+      const { family } = geoJsonToRgisGeometry(f.geometry)
+      if (family === 'None') noGeom.push(f)
+      else byFamily[family].push(f)
+    }
+
+    const activeFamilies = (['Point', 'Polyline', 'Polygon'] as const).filter((k) => byFamily[k].length > 0)
+    const familySuffix: Record<'Point' | 'Polyline' | 'Polygon', string> = {
+      Point: '点',
+      Polyline: '线',
+      Polygon: '面',
+    }
+
+    if (activeFamilies.length > 1) {
+      notices.push(`混合几何图层「${layer.name}」已按 RustGIS 规范拆分为 ${activeFamilies.length} 个单一几何图层`)
+    }
+
+    for (const fam of activeFamilies) {
+      const subName = activeFamilies.length > 1 ? `${layer.name}（${familySuffix[fam]}）` : layer.name
+      const subFeatures = byFamily[fam]
+      rgisLayers.push({
+        id: nextLayerId++,
+        name: subName,
+        visible: layer.visible,
+        dataset: buildRgisDataset(subName, fam, subFeatures),
+        renderer: layerToRgisRenderer(layer, fam, subFeatures),
+        transparency: 0,
+        expanded: true,
+        selectable: true,
+        graphics: false,
+        blend: 'Normal',
+        priority: 0,
+        geometry_rev: 0,
+      })
+    }
+
+    if (noGeom.length > 0) {
+      tables.push({
+        id: nextTableId++,
+        ...buildRgisDataset(activeFamilies.length > 0 ? `${layer.name}（属性表）` : layer.name, 'None', noGeom),
+      })
+    }
+  }
+
+  // 叠加服务（脱敏后写入 map.tiles）
+  const tiles: RgisTileLayer[] = []
+  for (const svc of opts.overlayServices ?? []) {
+    const cleanUrl = sanitizeTileUrl(svc.url)
+    if (!cleanUrl) continue
+    tiles.push({
+      id: svc.id,
+      name: svc.name,
+      kind: svc.kind === 'wms' ? 'wms' : svc.kind === 'wmts' ? 'wmts' : 'raster',
+      url: cleanUrl,
+      visible: svc.visible,
+      ...(svc.tileSize ? { tile_size: svc.tileSize } : {}),
+    })
+  }
+
+  const bbox = unionBboxes(state.layers)
+  const camera = bboxToCamera(bbox, opts.viewport ?? state.navigate ?? null)
+
+  const doc: RgisProjectDoc = {
+    format: RGIS_FORMAT,
+    requires: ['project-crs'],
+    name: projectName,
+    coordinate_system: 'LonLat',
+    maps: [
+      {
+        name: mapName,
+        layers: rgisLayers,
+        basemap: 'Paper',
+        ...(tiles.length > 0 ? { tiles } : {}),
+        camera,
+        bookmarks: [],
+        graticule: true,
+        projection: 'WebMercator',
+        popup_mode: 'Topmost',
+        next_layer_id: nextLayerId,
+      },
+    ],
+    active_map: 0,
+    tables,
+    next_table_id: nextTableId,
+    gp_history: [],
+    layouts: [],
+    folders: [],
+    styles: [],
+    ramps: [],
+    tasks: [],
+    gp_env: { extent: null, cell_size: null },
+    models: [],
+    workspaces: [],
+    link_views: false,
+    jobs: [],
+    offline_areas: [],
+    reports: [],
+    presentations: [],
+    notebooks: [],
+    dl_models: [],
+    shared: [],
+    data_stores: [],
+  }
+
+  const rgisJson = JSON.stringify(doc, null, 2)
+  if (effectiveFormat === 'rgispkg') {
+    const safeProject = sanitizeFileSegment(projectName, 'project')
+    pkgEntries[`${safeProject}.rgis`] = strToU8(rgisJson)
+    const pkgBytes = zipSync(pkgEntries, { level: 6 })
+    return {
+      format: 'rgispkg',
+      projectName,
+      rgisJson,
+      pkgBytes,
+      layerCount: rgisLayers.length,
+      tableCount: tables.length,
+      notices,
+    }
+  }
+
+  return {
+    format: 'rgis',
+    projectName,
+    rgisJson,
+    layerCount: rgisLayers.length,
+    tableCount: tables.length,
+    notices,
+  }
+}
+
+/** 构造适用于会话态的导入图层列表（大图层自动走 DuckDB + Arrow 管道）。 */
+export async function materializeImportedRgisLayers(
+  parsed: ParsedRgisProject,
+  allocId: () => string,
+  ingestBig?: (fc: FeatureCollection) => Promise<{
+    geojson: FeatureCollection
+    duckTable: string
+    duckGeom: { column: string; format: 'geometry' | 'wkb' | 'wkt'; sourceCrs: string | null }
+    totalCount: number
+    families?: string[]
+    fullBbox?: BBox | null
+  } | null>,
+): Promise<GisLayer[]> {
+  const out: GisLayer[] = []
+  for (const item of parsed.layers) {
+    let big: Awaited<ReturnType<NonNullable<typeof ingestBig>>> = null
+    if (ingestBig && item.geojson.features.length > RGIS_EMBED_LIMIT) {
+      try {
+        big = await ingestBig(item.geojson)
+      } catch {
+        big = null
+      }
+    }
+    const layer = makeResultLayer({
+      id: allocId(),
+      name: item.name,
+      geojson: big?.geojson ?? item.geojson,
+      source: 'rgis',
+      color: item.color,
+      ...(big
+        ? {
+            duckTable: big.duckTable,
+            duckGeom: big.duckGeom,
+            totalCount: big.totalCount,
+            families: big.families,
+            fullBbox: big.fullBbox,
+          }
+        : {}),
+    })
+    layer.visible = item.visible
+    if (item.fillColor) layer.fillColor = item.fillColor
+    if (item.pointRadius != null) layer.pointRadius = item.pointRadius
+    if (item.pointStrokeWidth != null) layer.pointStrokeWidth = item.pointStrokeWidth
+    if (item.thematic) layer.thematic = item.thematic
+    out.push(layer)
+  }
+  return out
+}
+
+export type RgisImportMode = 'replace' | 'merge'
+
+export type RgisIngestBigFn = (fc: FeatureCollection) => Promise<{
+  geojson: FeatureCollection
+  duckTable: string
+  duckGeom: { column: string; format: 'geometry' | 'wkb' | 'wkt'; sourceCrs: string | null }
+  totalCount: number
+  families?: string[]
+  fullBbox?: BBox | null
+} | null>
+
+export interface ApplyRgisDeps {
+  seqs: { importSeq: number; navigateSeq: number }
+  dropLayerResources: (layer: GisLayer) => void
+  servicesFile?: string
+  bumpActivateGis?: (sessionId?: string) => void
+  ingestBig?: RgisIngestBigFn
+}
+
+export interface ApplyRgisResult {
+  projectName: string
+  mapName: string
+  mode: RgisImportMode
+  layerIds: string[]
+  layerCount: number
+  totalFeatures: number
+  overlayAdded: number
+  notices: string[]
+  message: string
+}
+
+/** 将已解析的 .rgis 工程应用到目标会话态（支持 replace 清空重开 / merge 追加合并）。 */
+export async function applyRgisProjectToState(
+  parsed: ParsedRgisProject,
+  state: WebgisState,
+  sessionId: string | undefined,
+  mode: RgisImportMode,
+  deps: ApplyRgisDeps,
+): Promise<ApplyRgisResult> {
+  if (mode === 'replace') {
+    for (const oldLayer of state.layers) {
+      deps.dropLayerResources(oldLayer)
+    }
+    state.dataset = null
+    state.layers = []
+    state.pick = null
+  }
+
+  const newLayers = await materializeImportedRgisLayers(
+    parsed,
+    () => `rgis_${++deps.seqs.importSeq}`,
+    deps.ingestBig,
+  )
+  state.layers = [...state.layers, ...newLayers]
+
+  if (parsed.navigate) {
+    state.navigate = {
+      id: ++deps.seqs.navigateSeq,
+      lng: parsed.navigate.lng,
+      lat: parsed.navigate.lat,
+      zoom: parsed.navigate.zoom,
+    }
+  }
+
+  let overlayAdded = 0
+  if (deps.servicesFile && parsed.overlayServices.length > 0) {
+    try {
+      let current = await readServices(deps.servicesFile)
+      const existingUrls = new Set(current.map((s) => s.url))
+      for (const svc of parsed.overlayServices) {
+        if (existingUrls.has(svc.url)) continue
+        current = upsertService(current, { ...svc, id: '' })
+        existingUrls.add(svc.url)
+        overlayAdded++
+      }
+      if (overlayAdded > 0) await writeServices(current, deps.servicesFile)
+    } catch {
+      // 叠加服务写入失败不阻断工程加载
+    }
+  }
+
+  deps.bumpActivateGis?.(sessionId)
+
+  const totalFeatures = newLayers.reduce((sum, l) => sum + (l.totalCount ?? l.featureCount), 0)
+  const modeLabel = mode === 'replace' ? '清空并重新打开' : '追加到当前地图'
+  const extraParts: string[] = []
+  if (overlayAdded > 0) extraParts.push(`叠加瓦片 ${overlayAdded} 个`)
+  if (parsed.notices.length > 0) extraParts.push(parsed.notices.join('；'))
+  const suffix = extraParts.length > 0 ? `（${extraParts.join('；')}）` : ''
+  const message = `已${modeLabel}工程「${parsed.projectName}」：${newLayers.length} 个图层，共 ${totalFeatures} 个要素${suffix}`
+
+  return {
+    projectName: parsed.projectName,
+    mapName: parsed.mapName,
+    mode,
+    layerIds: newLayers.map((l) => l.id),
+    layerCount: newLayers.length,
+    totalFeatures,
+    overlayAdded,
+    notices: parsed.notices,
+    message,
+  }
+}
+
+// 供 TypeScript 检查使用 toWgs84 辅助函数（可用于自定义 EPSG:3857 几何批处理）
+export function reprojectMercatorFeatureCollection(fc: FeatureCollection): FeatureCollection {
+  return toWgs84(fc)
+}

@@ -1613,3 +1613,74 @@
   background: rgba(153, 27, 27, 0.94);
   border: 1px solid rgba(248, 113, 113, 0.55);
 }
+
+/* ============ .rgis 工程导入方式确认弹框 ============ */
+.projectModalBackdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.52);
+  backdrop-filter: blur(4px);
+}
+
+.projectModalCard {
+  width: min(90%, 380px);
+  padding: 18px 20px;
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-l1, #ffffff);
+  color: var(--dsw-alias-text-l1, #0f172a);
+  border: 1px solid var(--dsw-alias-border-l1, rgba(15, 23, 42, 0.12));
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.34);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.projectModalTitle {
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.projectModalDesc {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--dsw-alias-text-l2, #475569);
+  margin-bottom: 16px;
+  word-break: break-all;
+}
+
+.projectModalActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.projectModalBtn {
+  padding: 6px 12px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(15, 23, 42, 0.16));
+  background: var(--dsw-alias-bg-layer-l2, #f8fafc);
+  color: var(--dsw-alias-text-l1, #0f172a);
+}
+
+.projectModalBtn:hover {
+  filter: brightness(0.96);
+}
+
+.projectModalBtnPrimary {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.projectModalBtnGhost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--dsw-alias-text-l2, #64748b);
+}

@@ -16,12 +16,68 @@ export const IMAP_DRAG_MIME = 'application/x-dsh-imap-file'
 const DSH_FILE_DRAG_MIME = 'application/x-dsh-file'
 
 /** 支持通过右键「用 GIS 窗口打开」及拖拽直接上图的文件扩展名。 */
-export const GIS_FILE_EXT_RE = /\.(xlsx|xls|csv|geojson|json|shp|zip|kml|gpkg|gdb|tab|mif)$/i
+export const GIS_FILE_EXT_RE = /\.(xlsx|xls|csv|geojson|json|shp|zip|kml|gpkg|gdb|tab|mif|rgis|rgisx|rgispkg)$/i
+/** RustGIS 工程文件扩展名（导入前弹框由用户选择追加或清空重开）。 */
+export const RGIS_FILE_EXT_RE = /\.(rgis|rgisx|rgispkg)$/i
 
 export function isGisSupportedFile(nameOrPath: string | null | undefined): boolean {
   if (!nameOrPath || typeof nameOrPath !== 'string') return false
   const clean = nameOrPath.split(/[?#]/)[0]?.trim() ?? ''
   return GIS_FILE_EXT_RE.test(clean)
+}
+
+export function isRgisProjectFile(nameOrPath: string | null | undefined): boolean {
+  if (!nameOrPath || typeof nameOrPath !== 'string') return false
+  const clean = nameOrPath.split(/[?#]/)[0]?.trim() ?? ''
+  return RGIS_FILE_EXT_RE.test(clean)
+}
+
+export type ProjectImportMode = 'merge' | 'replace'
+
+export interface PendingProjectPrompt {
+  name: string
+  resolve: (mode: ProjectImportMode | null) => void
+}
+
+let projectPromptState: PendingProjectPrompt | null = null
+const projectPromptListeners = new Set<() => void>()
+
+function emitProjectPrompt(): void {
+  for (const fn of projectPromptListeners) fn()
+}
+
+/** 订阅待确认的 .rgis 工程导入弹框状态（由 GisSurface 统一渲染）。 */
+export function usePendingProjectImport(): PendingProjectPrompt | null {
+  return useSyncExternalStore(
+    (fn) => {
+      projectPromptListeners.add(fn)
+      return () => {
+        projectPromptListeners.delete(fn)
+      }
+    },
+    () => projectPromptState,
+  )
+}
+
+/** 弹框请用户选择「追加到当前地图」或「清空并重新打开」；取消返回 null。 */
+export function requestProjectImportMode(fileName: string): Promise<ProjectImportMode | null> {
+  if (projectPromptState) {
+    const prev = projectPromptState
+    projectPromptState = null
+    prev.resolve(null)
+  }
+  return new Promise<ProjectImportMode | null>((resolve) => {
+    projectPromptState = { name: fileName, resolve }
+    emitProjectPrompt()
+  })
+}
+
+export function resolveProjectImportMode(mode: ProjectImportMode | null): void {
+  if (!projectPromptState) return
+  const cur = projectPromptState
+  projectPromptState = null
+  emitProjectPrompt()
+  cur.resolve(mode)
 }
 
 export interface ConversationFileRef {
@@ -90,14 +146,22 @@ export async function importBrowserFileToGis(
   file: Blob,
   name: string,
   sessionId: string | undefined,
+  explicitMode?: ProjectImportMode,
 ): Promise<void> {
+  let mode: ProjectImportMode | undefined = explicitMode
+  if (isRgisProjectFile(name) && !mode) {
+    webgisModeStore.setMode(sessionId, 'gis')
+    const chosen = await requestProjectImportMode(name)
+    if (!chosen) return
+    mode = chosen
+  }
   setEntryToast({ kind: 'loading', text: `正在解析并上图：${name}…` })
   try {
     const data = await fileToBase64(file)
     const res = await fetch(sessionUrl(sessionId, '/webgis/import'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name, data }),
+      body: JSON.stringify({ name, data, ...(mode ? { mode } : {}) }),
     })
     const body = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string }
     if (!res.ok || body.ok === false) {
@@ -118,6 +182,14 @@ export async function openConversationFileInGis(
   // 1) 立即将当前会话切到左侧 GIS 地图模式
   webgisModeStore.setMode(sessionId, 'gis')
   const display = ref.name || ref.path?.split(/[\\/]/).pop() || '数据文件'
+
+  let projectMode: ProjectImportMode | undefined
+  if (isRgisProjectFile(ref.path || ref.url || display)) {
+    const chosen = await requestProjectImportMode(display)
+    if (!chosen) return
+    projectMode = chosen
+  }
+
   setEntryToast({ kind: 'loading', text: `正在解析并上图：${display}…` })
 
   try {
@@ -126,7 +198,7 @@ export async function openConversationFileInGis(
       const res = await fetch(sessionUrl(sessionId, '/webgis/load-local'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ path: ref.path }),
+        body: JSON.stringify({ path: ref.path, ...(projectMode ? { mode: projectMode } : {}) }),
       })
       const body = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string }
       if (res.ok && body.ok !== false) {
@@ -143,7 +215,7 @@ export async function openConversationFileInGis(
       const dl = await fetch(ref.url, { credentials: 'same-origin' })
       if (!dl.ok) throw new Error(`拉取文件失败（HTTP ${dl.status}）`)
       const blob = await dl.blob()
-      await importBrowserFileToGis(blob, display, sessionId)
+      await importBrowserFileToGis(blob, display, sessionId, projectMode)
       return
     }
 
@@ -152,7 +224,7 @@ export async function openConversationFileInGis(
       const res = await fetch(sessionUrl(sessionId, '/webgis/load-local'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ path: ref.name }),
+        body: JSON.stringify({ path: ref.name, ...(projectMode ? { mode: projectMode } : {}) }),
       })
       const body = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string }
       if (!res.ok || body.ok === false) throw new Error(body.message ?? `HTTP ${res.status}`)

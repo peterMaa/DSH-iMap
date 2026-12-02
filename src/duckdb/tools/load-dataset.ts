@@ -58,6 +58,9 @@ export function registerLoadDatasetTool(ctx: Context, { engine, sess, getAmapKey
         const remote = /^https?:\/\//i.test(source)
         const clean = remote ? new URL(source).pathname : source
         const ext = clean.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase() ?? ''
+        if (ext === 'rgis' || ext === 'rgisx' || ext === 'rgispkg') {
+          throw new Error('这是一个 RustGIS 工程文件（.rgis / .rgispkg），请改用 webgis_import_project 工具加载。')
+        }
         const isTabular = ext === 'csv' || ext === 'xlsx' || ext === 'xls'
         const csvOnly = [args.filter, args.limit].some(v => v !== undefined)
         if (ext !== 'csv' && csvOnly) throw new Error('filter/limit 仅适用于 CSV')

@@ -57,6 +57,8 @@ export { wgs84ToGcj02, gcj02ToWgs84, bd09ToWgs84, transformGeoJsonCoords } from 
 export { matchChinaAdmin, adminToPointGeometry, adminToPolygonGeometry } from './china-admin.js'
 export { parseXlsxBuffer, buildXlsxBuffer } from './xlsx-parse.js'
 export { resolveRowsToGeoFeatures, parseAmapDistrictPolyline } from './amap-geocode.js'
+export { isRgisFileName, parseRgisProject, serializeRgisProject, shouldExportAsRgisPkg } from './rgis-project.js'
+import { registerRgisProjectTools } from './rgis-tools.js'
 import type { RouteApi, RouteDef } from './route-shared.js'
 import { route } from './route-shared.js'
 import { handlePick } from './routes-pick.js'
@@ -64,7 +66,7 @@ import {
   handleArrow, handleArrowAttr, handleArrowRid, handleDataset, handleGisResult,
   handleLayerAttrs, handleLayerRender, handleLayerRow, handlePluginConfig, handleState, handleStatus,
 } from './routes-state.js'
-import { handleExport, handleImport, handleLayerAction, handleLoadLocal } from './routes-layers.js'
+import { handleExport, handleImport, handleLayerAction, handleLoadLocal, handleProjectExport } from './routes-layers.js'
 import { handleAttachment, handleExportImage } from './routes-export.js'
 import { handleBasemapExtract } from './routes-basemap.js'
 import {
@@ -495,6 +497,7 @@ export function apply(ctx: Context, config: Config): void {
     route('POST', '/webgis/import', handleImport),
     route('POST', '/webgis/load-local', handleLoadLocal),
     route(null, '/webgis/export', handleExport),
+    route('GET', '/webgis/project-export', handleProjectExport),
     route('POST', '/webgis/export-image', handleExportImage),
     route('POST', '/webgis/basemap-extract', handleBasemapExtract),
     route('GET', '/webgis/attachment', handleAttachment),
@@ -920,6 +923,16 @@ export function apply(ctx: Context, config: Config): void {
     duckdb: config.duckdb,
     getAmapKey: () => effectiveAmap().key,
     onLayerPushed: bumpActivateGis,
+  })
+
+  // ---- RustGIS (.rgis / .rgispkg) 工程导入/导出工具 ----
+  registerRgisProjectTools(ctx, {
+    stateFor,
+    seqs,
+    dropLayerResources,
+    servicesFile,
+    getAmapKey: () => effectiveAmap().key,
+    bumpActivateGis,
   })
 
   // ---- GIS小助手 (GIS-Assistant) Skill + 文件预检/批量地理编码工具 ----

@@ -14,11 +14,12 @@ import type { TiandituConfig } from './tianditu-config.js'
 import type { VisionConfig } from './vision-chain.js'
 import type { WebgisState } from './session-state.js'
 
-/** 出图/导入/点选的自增序号（路由与工具共用同一对象，保持原递增语义）。 */
+/** 出图/导入/点选/导航的自增序号（路由与工具共用同一对象，保持原递增语义）。 */
 export interface Seqs {
   pickSeq: number
   importSeq: number
   exportSeq: number
+  navigateSeq: number
 }
 
 /** apply 闭包内路由 handler 需要的全部共享对象（能拿到同一组 api 字段即可）。 */

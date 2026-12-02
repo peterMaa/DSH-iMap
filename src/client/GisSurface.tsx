@@ -6,8 +6,12 @@ import { ModeSelector } from './ModeSelector.js'
 import {
   handleGisDropTransfer,
   hasFileDragPayload,
+  requestProjectImportMode,
+  resolveProjectImportMode,
   syncActiveSessionForFileEntry,
   useFileEntryToast,
+  usePendingProjectImport,
+  type ProjectImportMode,
 } from './file-entry.js'
 import type { WebgisT } from './webgis-i18n.js'
 import styles from './webgis.module.css'
@@ -41,7 +45,11 @@ function readChatWidth(): number {
 }
 
 /** 传给懒加载 MapView 的 props（手写镜像，与 MapView.tsx 的入参一致；跨 bundle 走运行参数注入）。 */
-export type GisMapCompProps = { sessionId?: string; t: WebgisT }
+export type GisMapCompProps = {
+  sessionId?: string
+  t: WebgisT
+  onAskProjectImportMode?: (fileName: string) => Promise<ProjectImportMode | null>
+}
 
 /**
  * shell.overlay 入口：GIS 模式下渲染全帧地图；新对话空白页渲染模式选择器。
@@ -81,6 +89,7 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
   const sessions = useSessions((s) => s)
   const mode = useWebgisMode(current)
   const entryToast = useFileEntryToast()
+  const pendingProject = usePendingProjectImport()
   syncActiveSessionForFileEntry(current)
   const currentRef = useRef<typeof current>(current)
   currentRef.current = current
@@ -440,9 +449,46 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
         onDrop={onMapDrop}
       >
         {MapComp ? (
-          <MapComp sessionId={current} t={t} />
+          <MapComp sessionId={current} t={t} onAskProjectImportMode={requestProjectImportMode} />
         ) : (
           <div className={styles.gisLoading}>{mapLoading ? t('gis.mapLoading') : t('gis.mapLoadFailed')}</div>
+        )}
+        {pendingProject && (
+          <div
+            className={styles.projectModalBackdrop}
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('project.openTitle')}
+            onClick={() => resolveProjectImportMode(null)}
+          >
+            <div className={styles.projectModalCard} onClick={(e) => e.stopPropagation()}>
+              <div className={styles.projectModalTitle}>{t('project.openTitle')}</div>
+              <div className={styles.projectModalDesc}>{t('project.openDesc', { name: pendingProject.name })}</div>
+              <div className={styles.projectModalActions}>
+                <button
+                  type="button"
+                  className={styles.projectModalBtn}
+                  onClick={() => resolveProjectImportMode('merge')}
+                >
+                  {t('project.appendBtn')}
+                </button>
+                <button
+                  type="button"
+                  className={`${styles.projectModalBtn} ${styles.projectModalBtnPrimary}`}
+                  onClick={() => resolveProjectImportMode('replace')}
+                >
+                  {t('project.replaceBtn')}
+                </button>
+                <button
+                  type="button"
+                  className={`${styles.projectModalBtn} ${styles.projectModalBtnGhost}`}
+                  onClick={() => resolveProjectImportMode(null)}
+                >
+                  {t('project.cancelBtn')}
+                </button>
+              </div>
+            </div>
+          </div>
         )}
         {entryToast && (
           <div

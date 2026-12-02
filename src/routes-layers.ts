@@ -3,7 +3,8 @@
  * 拆分自 src/index.ts 的 HTTP 路由大 handler；行为零变化。
  */
 import { existsSync } from 'node:fs'
-import { isAbsolute, resolve as resolvePath } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { dirname, isAbsolute, resolve as resolvePath } from 'node:path'
 import {
   download, exportName, json, jsonError, MAX_IMPORT_BODY, MAX_IMPORT_BYTES,
   MAX_LAYER_ACTION_BODY, notFound, readBody,
@@ -14,6 +15,11 @@ import { loadCsvTextAsync, loadDataset, loadXlsxBuffer, parseShapefileBuffer } f
 import { makeResultLayer, normalizeFC } from './geo-processing.js'
 import { moveLayerTo } from './layer-order.js'
 import { ingestBigGeojson, type IngestBigResult } from './duckdb-tools.js'
+import {
+  applyRgisProjectToState, isRgisFileName, parseRgisProject, serializeRgisProject,
+  type RgisImportMode,
+} from './rgis-project.js'
+import { readServices } from './webgis-services-io.js'
 import type { AutoGeometryMode } from './amap-geocode.js'
 import type { FeatureCollection } from 'geojson'
 import type { GeoJson } from './session-state.js'
@@ -71,7 +77,7 @@ export const handleImport: RouteHandler = (req, res, _url, _pathname, sessionId,
     try {
       const raw = await readBody(req, MAX_IMPORT_BODY)
       const data = JSON.parse(raw) as {
-        name?: unknown; data?: unknown; sheet?: unknown; geometryMode?: unknown
+        name?: unknown; data?: unknown; sheet?: unknown; geometryMode?: unknown; mode?: unknown
       }
       const name = typeof data.name === 'string' && data.name ? data.name : 'import'
       const b64 = typeof data.data === 'string' ? data.data : ''
@@ -79,8 +85,23 @@ export const handleImport: RouteHandler = (req, res, _url, _pathname, sessionId,
       const buf = Buffer.from(b64, 'base64')
       if (buf.byteLength > MAX_IMPORT_BYTES) return void jsonError(res, 400, '文件超过 32MB 上限')
       const cleanName = name.replace(/[\\/:*?"<>|]/g, '_')
-      const ext = cleanName.toLowerCase().match(/\.(zip|shp|csv|xlsx|xls|geojson|json)$/)?.[1] ?? null
       const amapKey = api.effectiveAmap().key
+
+      // RustGIS 工程文件（.rgis / .rgisx / .rgispkg）：还原多图层、专题样式、视野与叠加服务
+      if (isRgisFileName(cleanName)) {
+        const importMode: RgisImportMode = data.mode === 'merge' ? 'merge' : 'replace'
+        const parsed = await parseRgisProject(buf, { amapKey })
+        const applied = await applyRgisProjectToState(parsed, state, sessionId, importMode, {
+          seqs: api.seqs,
+          dropLayerResources: api.dropLayerResources,
+          servicesFile: api.servicesFile,
+          bumpActivateGis: api.bumpActivateGis,
+          ingestBig: ingestBigGeojson,
+        })
+        return void json(res, { ok: true, kind: 'project', ...applied })
+      }
+
+      const ext = cleanName.toLowerCase().match(/\.(zip|shp|csv|xlsx|xls|geojson|json)$/)?.[1] ?? null
       const geometryMode: AutoGeometryMode =
         data.geometryMode === 'point' || data.geometryMode === 'polygon' ? data.geometryMode : 'auto'
       const sheetOpt = typeof data.sheet === 'string' || typeof data.sheet === 'number' ? data.sheet : undefined
@@ -173,14 +194,33 @@ async function resolveSessionFilePath(
 }
 
 export const handleLoadLocal: RouteHandler = (req, res, _url, _pathname, sessionId, state, api) => {
-  // 对话内文件直接按宿主机路径加载上图（免浏览器往返上传，支持 xlsx/csv/geojson/shp/zip/gpkg/kml）。
+  // 对话内文件直接按宿主机路径加载上图（免浏览器往返上传，支持 xlsx/csv/geojson/shp/zip/gpkg/kml/rgis/rgispkg）。
   return void (async () => {
     try {
       const raw = await readBody(req, 64 * 1024)
-      const data = JSON.parse(raw) as { path?: unknown; sheet?: unknown; geometryMode?: unknown }
+      const data = JSON.parse(raw) as { path?: unknown; sheet?: unknown; geometryMode?: unknown; mode?: unknown }
       const inputPath = typeof data.path === 'string' ? data.path.trim() : ''
       if (!inputPath) return void jsonError(res, 400, '缺少文件路径 path')
       const resolved = await resolveSessionFilePath(inputPath, sessionId, api)
+
+      // RustGIS 工程文件（.rgis / .rgisx / .rgispkg）：支持宿主机目录内相对路径流式图层
+      if (isRgisFileName(resolved)) {
+        const importMode: RgisImportMode = data.mode === 'merge' ? 'merge' : 'replace'
+        const buf = await readFile(resolved)
+        const parsed = await parseRgisProject(buf, {
+          baseDir: dirname(resolved),
+          amapKey: api.effectiveAmap().key,
+        })
+        const applied = await applyRgisProjectToState(parsed, state, sessionId, importMode, {
+          seqs: api.seqs,
+          dropLayerResources: api.dropLayerResources,
+          servicesFile: api.servicesFile,
+          bumpActivateGis: api.bumpActivateGis,
+          ingestBig: ingestBigGeojson,
+        })
+        return void json(res, { ok: true, kind: 'project', ...applied })
+      }
+
       const geometryMode: AutoGeometryMode =
         data.geometryMode === 'point' || data.geometryMode === 'polygon' ? data.geometryMode : 'auto'
       const sheetOpt = typeof data.sheet === 'string' || typeof data.sheet === 'number' ? data.sheet : undefined
@@ -243,4 +283,38 @@ export const handleExport: RouteHandler = (_req, res, url, _pathname, _sessionId
   } else {
     return void jsonError(res, 400, `未知导出格式 ${format}（geojson/csv/shp）`)
   }
+}
+
+export const handleProjectExport: RouteHandler = (_req, res, url, _pathname, _sessionId, state, api) => {
+  // 一键导出工程：format=auto（默认，>10 万行未物化 DuckDB 大图层自动打包 .rgispkg，否则输出 .rgis）| rgis | rgispkg。
+  return void (async () => {
+    try {
+      const rawFmt = url.searchParams.get('format') ?? 'auto'
+      const format: 'auto' | 'rgis' | 'rgispkg' =
+        rawFmt === 'rgis' || rawFmt === 'rgispkg' ? rawFmt : 'auto'
+      const rawName = (url.searchParams.get('name') ?? '').trim() || 'IMap-Project'
+      const lng = Number(url.searchParams.get('lng'))
+      const lat = Number(url.searchParams.get('lat'))
+      const zoom = Number(url.searchParams.get('zoom'))
+      const viewport = Number.isFinite(lng) && Number.isFinite(lat)
+        ? { lng, lat, ...(Number.isFinite(zoom) ? { zoom } : {}) }
+        : null
+      const services = await readServices(api.servicesFile).catch(() => [])
+      const out = await serializeRgisProject(state, {
+        projectName: rawName,
+        format,
+        viewport,
+        overlayServices: services,
+      })
+      if (out.format === 'rgispkg' && out.pkgBytes) {
+        const fn = exportName(out.projectName, 'rgispkg')
+        download(res, out.pkgBytes, fn.ascii, fn.utf8enc, 'application/zip')
+      } else {
+        const fn = exportName(out.projectName, 'rgis')
+        download(res, out.rgisJson, fn.ascii, fn.utf8enc, 'application/json; charset=utf-8')
+      }
+    } catch (err) {
+      jsonError(res, 500, err instanceof Error ? err.message : '导出工程失败')
+    }
+  })()
 }
