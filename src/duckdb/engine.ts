@@ -79,7 +79,7 @@ export class DuckDbEngine {
     this.conn = await this.db.connect()
     // 可写 temp 目录：DuckDB 超出 memory_limit 需要 spill 落盘时，默认写到进程 CWD——宿主 CWD 常不可写，
     // 大表建表（如 168 万×22 列 union）会报「无法创建 .tmp」。显式指到 OS temp 并确保目录存在。
-    const tmpDir = join(tmpdir(), 'dsh-imap-duckdb').replace(/\\/g, '/')
+    const tmpDir = join(tmpdir(), 'duckmap-duckdb').replace(/\\/g, '/')
     try { mkdirSync(tmpDir, { recursive: true }) } catch { /* 失败则交给 DuckDB 默认行为 */ }
     try { await this.conn.run(`SET temp_directory='${tmpDir}'`) } catch { /* 使用 DuckDB 默认目录 */ }
     // 内存兜底防 OOM；失败不影响后续（继续尝试真实查询）。
@@ -274,7 +274,7 @@ export class DuckDbEngine {
     table: string,
     fc: FeatureCollection,
   ): Promise<{ count: number; columns: string[]; geomColumn: string | null }> {
-    const path = join(tmpdir(), `dsh-imap-import-${process.pid}-${++this.ingestSeq}.geojson`)
+    const path = join(tmpdir(), `duckmap-import-${process.pid}-${++this.ingestSeq}.geojson`)
     try {
       writeFileSync(path, JSON.stringify(fc), 'utf8')
       if (!(await this.ensureSpatial())) throw new Error('空间扩展未加载（ST_Read 需要 DuckDB spatial）')

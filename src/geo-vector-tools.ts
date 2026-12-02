@@ -1,5 +1,5 @@
 /**
- * dsh-imap GIS 工具层 · 矢量扩展域（功能 4）：smooth / reproject / regular_grid /
+ * duckmap GIS 工具层 · 矢量扩展域（功能 4）：smooth / reproject / regular_grid /
  * voronoi / attribute_join / select_by_location。注册逻辑与工具行为与拆分前
  * geo-tools.ts 完全一致，仅把 sess/schema/文案等共享件来源从大闭包改为 runtime 参数 rt。
  */

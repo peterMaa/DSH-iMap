@@ -3,7 +3,7 @@
  * - WGS-84 ↔ GCJ-02（国家测绘局加密坐标 / 火星坐标，高德地图底图与地理编码接口使用）
  * - BD-09 → GCJ-02 / WGS-84（百度地图坐标导入转正）
  *
- * 架构约定：dsh-imap 全栈内存态、DuckDB、PostGIS 与 GeoJSON 导出始终以标准 WGS-84 为唯一真源；
+ * 架构约定：duckmap 全栈内存态、DuckDB、PostGIS 与 GeoJSON 导出始终以标准 WGS-84 为唯一真源；
  * 仅在前端激活 GCJ-02 底图渲染/交互拾取时做双向无损变换，以及导入显式 GCJ-02/BD-09 数据源时归一至 WGS-84。
  */
 

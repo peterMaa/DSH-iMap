@@ -1,4 +1,4 @@
-# dsh-imap
+# DuckMap
 
 A WebGIS plugin for **DeepSeek Harness (DSH)** that puts a working map inside the
 conversation: the model loads data, reads the map, and runs spatial analysis through
@@ -22,7 +22,7 @@ Author: Jason · Feedback: [myshow@outlook.com](mailto:myshow@outlook.com)
 | DSH surface | Web profile (`webServer` service) |
 | DuckDB runtime | `@duckdb/node-api` with its prebuilt platform binding (no compile step) |
 
-The plugin identifier is `dsh-imap` everywhere: package name, the loader row in
+The plugin identifier is `duckmap` (display name **DuckMap**) everywhere: package name, the loader row in
 `cordis.patch.yml`, the browser module id, and the map surface registration.
 
 ## Install
@@ -147,7 +147,7 @@ everything to the browser at once.
 
 ## Configuration
 
-Settings → Plugins → the **dsh-imap** tab, or the plugin row config in
+Settings → Plugins → the **duckmap** tab, or the plugin row config in
 `cordis.patch.yml`:
 
 | Key | Purpose |
@@ -198,7 +198,7 @@ self-intersections and zero-area rings. Use `points` for several points in one l
 
 Relative to `dsh-webgis` 0.2.2:
 
-- **One identifier, `dsh-imap`** — package name, loader row, browser module id, lazy
+- **One identifier, `duckmap`** — package name, loader row, browser module id, lazy
   chunk ids and map surface id all agree, so the plugin can be installed from source
   as a single unit.
 - **Harness baseline** — `devDependencies` pinned to the DSH release the plugin is

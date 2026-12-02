@@ -4,7 +4,7 @@
  * 1. 原生对接 DSH `@deepseek-ai/dsh-client-ui-context-menu`（经 Cordis 运行时动态探测 `contextMenus`，
  *    不引入跨插件值 import 以遵守 tsdown 纯度门）；
  * 2. 对话 DOM 增强兜底：为对话流中的可上图文件引用（如 `渲染文档 · xxx.xlsx`、`@xxx.xlsx`、文件链接）
- *    补挂原生拖拽载荷（`application/x-dsh-imap-file`）与浮动右键菜单项（紧跟「在浮窗中打开」之后）；
+ *    补挂原生拖拽载荷（`application/x-duckmap-file`）与浮动右键菜单项（紧跟「在浮窗中打开」之后）；
  * 3. 统一上图状态反馈 store（`useFileEntryToast`），在地图顶部实时展示解析/地理编码进度与结果。
  */
 import { useSyncExternalStore } from 'react'
@@ -12,7 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { sessionUrl } from './sessionUrl.js'
 import { webgisModeStore } from './webgisMode.js'
 
-export const IMAP_DRAG_MIME = 'application/x-dsh-imap-file'
+export const IMAP_DRAG_MIME = 'application/x-duckmap-file'
 const DSH_FILE_DRAG_MIME = 'application/x-dsh-file'
 
 /** 支持通过右键「用 GIS 窗口打开」及拖拽直接上图的文件扩展名。 */
@@ -438,14 +438,14 @@ export function installConversationFileEntry(ctx: Context): void {
       if (kind === 'sessionHeader' || kind === 'session' || kind === 'message') return
       try {
         const dispose = cm.register({
-          id: `dsh-imap:open-in-gis:${kind}`,
+          id: `duckmap:open-in-gis:${kind}`,
           target: kind,
           order: 25,
           resolve: (targetValue: unknown) => {
             const ref = extractFileRefFromTarget(targetValue)
             if (!ref) return null
             return {
-              id: 'dsh-imap:open-in-gis',
+              id: 'duckmap:open-in-gis',
               label: getLabel(),
               run: () => {
                 void openConversationFileInGis(ref)

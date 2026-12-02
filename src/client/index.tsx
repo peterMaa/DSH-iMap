@@ -55,15 +55,15 @@ export function apply(ctx: Context): void {
   // 一排 tab（清单 + IMap）。
   //
   // label 是**注册方自己本地化好的文本**，不是词典键（ui-settings 的槽注释：
-  // "label (registrant-localized tab text)"）。取语言中立的 'IMap'，
+  // "label (registrant-localized tab text)"）。取语言中立的 'DuckMap'，
   // 中英文下都正确；要随语言变化才需要按 locale 重注册（当前不需要）。
   //
   // locale: WEBGIS_NS → DSH 渲染器给该入口注入随语言切换的 `t` prop（卡片内部文案仍走词典）。
   ctx.slots.inject('settings.plugins.tab', () => (console.info('[webgis] settings tab registered'), ctx.slots.register({
     name: 'settings.plugins.tab',
-    id: 'webgis',
+    id: 'duckmap',
     order: 30,
-    label: 'IMap',
+    label: 'DuckMap',
     locale: WEBGIS_NS,
   } as { name: 'settings.plugins.tab'; id: string; order: number; label: string; locale: 'webgis' }, WebgisConfigCard)))
 
@@ -71,7 +71,7 @@ export function apply(ctx: Context): void {
   // （进 GIS 模式才拉）；此文件不再静态引 MapView/maplibre。
   ctx.slots.inject('shell.overlay', () => (console.info('[webgis] overlay slot registered (map surface)'), ctx.slots.register({
     name: 'shell.overlay',
-    id: 'dsh-imap-surface',
+    id: 'duckmap-surface',
     locale: WEBGIS_NS,
   } as { name: 'shell.overlay'; id: string; locale: 'webgis' }, GisSurface)))
 

@@ -1,7 +1,7 @@
 {
-  "name": "dsh-imap",
+  "name": "duckmap",
   "version": "0.2.2",
-  "description": "DeepSeek Harness (DSH) WebGIS plugin — map reading, map manipulation and 3D world comprehension (dsh-iMap fork).",
+  "description": "DuckMap — DeepSeek Harness (DSH) WebGIS plugin: map reading, map manipulation and 3D world comprehension.",
   "keywords": [
     "dsh",
     "webgis",

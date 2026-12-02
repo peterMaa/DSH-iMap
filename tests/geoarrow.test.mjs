@@ -106,7 +106,7 @@ test('wkbRowsToGeoArrowTable：无有效几何 → null', () => {
 })
 
 test('真实引擎：duckTable 全表 → Point GeoArrow 表（arrow 路由的数据来源）', async () => {
-  const dir = join(tmpdir(), `dsh-imap-geoarrow-${process.pid}`)
+  const dir = join(tmpdir(), `duckmap-geoarrow-${process.pid}`)
   mkdirSync(dir, { recursive: true })
   let out = 'id,name,lon_wgs84,lat_wgs84,city\n'
   for (let i = 1; i <= 20; i++) out += `${i},p${i},${(113 + i / 100).toFixed(4)},${(23 + i / 100).toFixed(4)},${i % 2 ? '天河' : '越秀'}\n`

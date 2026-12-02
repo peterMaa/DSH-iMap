@@ -71,7 +71,7 @@ function poiCsv(n) {
 
 let dir
 before(() => {
-  dir = join(tmpdir(), `dsh-imap-duckdb-${process.pid}`)
+  dir = join(tmpdir(), `duckmap-duckdb-${process.pid}`)
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'poi.csv'), poiCsv(200))
   writeFileSync(join(dir, 'xy.csv'), 'id,label,x,y\n1,a,113.3,23.1\n2,b,113.4,23.2\n3,c,113.5,23.3\n')

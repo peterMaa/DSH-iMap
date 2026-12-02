@@ -1,5 +1,5 @@
 /**
- * dsh-imap GIS 工具层：把 geo-processing 的矢量操作暴露为 DSH 可调工具。
+ * duckmap GIS 工具层：把 geo-processing 的矢量操作暴露为 DSH 可调工具。
  *
  * 本文件已按功能域拆分（纯重构，行为/注册工具全量零变化）：
  * - `geo-tools-runtime.ts`：createGeoToolRuntime(stateFor, hooks?) —— 注册所需「跨域共享但

@@ -134,7 +134,7 @@ export function createPool(cfg: PostgisConfig): Pool {
     connectionTimeoutMillis: cfg.connectionTimeoutMs ?? 5000,
     // 只读 + 语句超时：任何写操作（INSERT/UPDATE/DELETE/DDL）都会在数据库层被拒绝
     options: '-c default_transaction_read_only=on -c statement_timeout=30000',
-    application_name: 'dsh-imap',
+    application_name: 'duckmap',
   })
 }
 
