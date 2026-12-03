@@ -149,6 +149,8 @@ const zh = {
   'project.appendBtn': '追加到当前地图',
   'project.replaceBtn': '清空并重新打开',
   'project.cancelBtn': '取消',
+  'project.referencePrefilled': '已把「引用原会话」填入输入框，确认后点发送即可',
+  'project.referencePrefillFailed': '已识别到原会话引用，但未能自动填入输入框',
   // ---- 地图底部状态条（当前缩放 / 视窗范围）----
   'mapinfo.title': '当前缩放级别与可视范围（随地图移动/缩放更新）',
   'mapinfo.zoom': '缩放',
@@ -380,6 +382,8 @@ const en: Record<WebgisKey, string> = {
   'project.appendBtn': 'Append to Current Map',
   'project.replaceBtn': 'Clear & Reopen',
   'project.cancelBtn': 'Cancel',
+  'project.referencePrefilled': 'The referenced session was inserted into the input box — send it when ready',
+  'project.referencePrefillFailed': 'The referenced session was detected but could not be inserted into the input box',
   'mapinfo.title': 'Current zoom level and visible extent (updates as you pan / zoom)',
   'mapinfo.zoom': 'Zoom',
   'mapinfo.lng': 'Lng',

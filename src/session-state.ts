@@ -151,6 +151,7 @@ export interface WebgisState {
   /** 出图等待被打断的原因（用户关掉了出图弹窗）→ 等待者立刻返回，不必干等 60s 超时。 */
   exportError: string | null
   /** 最近一次出图结果（附件引用；AI 工具 webgis_get_export_map 读取）。 */
+  referencePrompt: { seq: number; text: string; sessionId: string } | null
   exportImage: ExportImageResult | null
   /** host 发起的「导出底图矢量要素」请求（AI 工具 webgis_export_basemap 设置；客户端见新 seq → 提取后回传）。 */
   basemapRequest: { seq: number; params: BasemapExportParams } | null
@@ -171,7 +172,7 @@ const ANON_KEY = 'anon'
 export function emptyWebgisState(): WebgisState {
   return {
     dataset: null, navigate: null, pick: null, screenshots: new Map(), capture: null, captureError: null, lastClientPollAt: null,
-    exportRequest: null, exportImage: null, exportError: null,
+    exportRequest: null, exportImage: null, exportError: null, referencePrompt: null,
     basemapRequest: null, basemapResult: null, basemapError: null,
     layers: [],
   }

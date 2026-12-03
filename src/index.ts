@@ -94,6 +94,8 @@ export interface Config {
   tiandituKey?: string
   /** 默认数据集：插件包内相对路径 / 绝对路径 / http(s) URL。 */
   defaultDataset?: string
+  /** 导入 .rgis 工程时，若工程来自其它会话，是否把「引用原会话」文本预填到输入框（默认开）。 */
+  referenceOnImport?: boolean
   /**
    * 视觉模型（看图委托）：主模型为文本模型、点击截图存在时，`webgis_get_pick`
    * 会委托视觉链路分析地图截图并把文字分析返回给主模型。
@@ -113,6 +115,7 @@ export const Config: z<Config> = z.object({
   amapKey: z.string().default(''),
   tiandituKey: z.string().default(''),
   defaultDataset: z.string().default(''),
+  referenceOnImport: z.boolean().default(true),
   vision: z.object({
     provider: z.string().required(false),
     model: z.string().required(false),
@@ -267,7 +270,7 @@ export function apply(ctx: Context, config: Config): void {
     })
     st.layers = [layer, ...st.layers.filter((l) => l.id !== 'dataset')]
   }
-  const seqs = { navigateSeq: 0, captureSeq: 0, pickSeq: 0, importSeq: 0, datasetSeq: 0, exportSeq: 0, basemapSeq: 0 }
+  const seqs = { navigateSeq: 0, captureSeq: 0, pickSeq: 0, importSeq: 0, datasetSeq: 0, exportSeq: 0, basemapSeq: 0, referenceSeq: 0 }
   const captureView = (sessionId: string | undefined, signal: AbortSignal) =>
     awaitCurrentViewCapture(stateFor(sessionId), ++seqs.captureSeq, undefined, anonPolledAt(), signal)
 
@@ -932,6 +935,7 @@ export function apply(ctx: Context, config: Config): void {
     dropLayerResources,
     servicesFile,
     getAmapKey: () => effectiveAmap().key,
+    referenceOnImport: () => config.referenceOnImport !== false,
     bumpActivateGis,
   })
 

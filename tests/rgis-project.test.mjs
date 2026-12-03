@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { strToU8, unzipSync, zipSync } from 'fflate'
 import {
   applyRgisProjectToState,
+  buildSessionReferencePrompt,
   cameraToNavigate,
   isRgisFileName,
   parseRgisProject,
@@ -338,4 +339,29 @@ test('applyRgisProjectToState：merge（追加到当前地图）与 replace（�
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+
+test('工程元数据：保存时间与会话来源往返，并生成「引用原会话」提示', async () => {
+  const now = new Date('2026-12-03T04:00:00.000Z')
+  const exported = await serializeRgisProject(emptyWebgisState(), {
+    projectName: 'Meta', format: 'rgis', now,
+    session: { id: 'session-abc', name: '浦东分析' },
+  })
+  const doc = JSON.parse(exported.rgisJson)
+  assert.equal(doc.metadata.dsh.savedAt, now.toISOString())
+  assert.equal(doc.metadata.dsh.sessionId, 'session-abc')
+  assert.equal(doc.metadata.dsh.sessionName, '浦东分析')
+
+  const parsed = await parseRgisProject(exported.rgisJson)
+  assert.equal(parsed.dsh?.sessionId, 'session-abc')
+  assert.equal(parsed.dsh?.sessionName, '浦东分析')
+  // 同会话导入不提示
+  assert.equal(buildSessionReferencePrompt(parsed.dsh, 'session-abc', 1), null)
+  // 跨会话导入生成规范引用
+  const prompt = buildSessionReferencePrompt(parsed.dsh, 'session-other', 7)
+  assert.equal(prompt?.seq, 7)
+  assert.match(prompt.text, /浦东分析/)
+  assert.match(prompt.text, /dsh-session:[A-Za-z0-9_-]+/)
+  assert.match(prompt.text, /原会话参考背景和地图数据已加载/)
 })

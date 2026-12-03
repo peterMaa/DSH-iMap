@@ -16,6 +16,7 @@ import {
   parseRgisProject,
   RGIS_MAX_BYTES,
   serializeRgisProject,
+  buildSessionReferencePrompt,
   type RgisImportMode,
 } from './rgis-project.js'
 import { ingestBigGeojson } from './duckdb-tools.js'
@@ -29,10 +30,12 @@ export { applyRgisProjectToState, type ApplyRgisDeps, type ApplyRgisResult, type
 
 export interface RgisToolDeps {
   stateFor: (sessionId?: string) => WebgisState
-  seqs: { importSeq: number; navigateSeq: number }
+  seqs: { importSeq: number; navigateSeq: number; referenceSeq: number }
   dropLayerResources: (layer: GisLayer) => void
   servicesFile: string
   getAmapKey: () => string
+  /** 是否把「引用原会话」文本预填到输入框（默认开）。 */
+  referenceOnImport?: () => boolean
   bumpActivateGis: (sessionId?: string) => void
 }
 
@@ -134,6 +137,12 @@ export function registerRgisProjectTools(ctx: Context, deps: RgisToolDeps): void
           ...deps,
           ingestBig: ingestBigGeojson,
         })
+        if (deps.referenceOnImport?.() !== false) {
+          st.referencePrompt = buildSessionReferencePrompt(parsed.dsh, exec.agent?.id, deps.seqs.referenceSeq + 1)
+          if (st.referencePrompt) deps.seqs.referenceSeq += 1
+        } else {
+          st.referencePrompt = null
+        }
         return {
           ok: true,
           projectName: applied.projectName,
@@ -188,10 +197,23 @@ export function registerRgisProjectTools(ctx: Context, deps: RgisToolDeps): void
         const reqFmt: 'auto' | 'rgis' | 'rgispkg' =
           args.format === 'rgis' || args.format === 'rgispkg' ? args.format : 'auto'
         const name = (typeof args.name === 'string' && args.name.trim()) ? args.name.trim() : 'IMap Project'
+        // 写入来源会话元数据（保存时间由 serialize 生成；标题取不到则回退 session id）。
+        const sessionId = exec.agent?.id
+        let sessionName = ''
+        if (sessionId) {
+          try {
+            const q = (ctx as unknown as {
+              sessionQuery?: { readTitle?: (id: string) => Promise<{ title?: unknown } | undefined> }
+            }).sessionQuery
+            const snap = await q?.readTitle?.(sessionId)
+            if (typeof snap?.title === 'string') sessionName = snap.title
+          } catch { /* 标题不可用不影响导出 */ }
+        }
         const serialized = await serializeRgisProject(st, {
           projectName: name,
           format: reqFmt,
           overlayServices: services,
+          session: sessionId ? { id: sessionId, name: sessionName } : undefined,
         })
 
         const ext = serialized.format

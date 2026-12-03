@@ -20,6 +20,7 @@ export interface Seqs {
   importSeq: number
   exportSeq: number
   navigateSeq: number
+  referenceSeq: number
 }
 
 /** apply 闭包内路由 handler 需要的全部共享对象（能拿到同一组 api 字段即可）。 */

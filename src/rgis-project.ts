@@ -271,10 +271,21 @@ export interface RgisTable extends RgisDataset {
   id: number
 }
 
+/** DSH 扩展元数据：工程来自哪个会话、何时保存（RustGIS 忽略未知字段）。 */
+export interface RgisDshMetadata {
+  savedAt?: string
+  sessionId?: string
+  sessionName?: string
+  app?: string
+  appVersion?: string
+}
+
 export interface RgisProjectDoc {
   format: number
   requires?: string[] | null
   name: string
+  /** DSH 扩展：保存时间与会话来源（RustGIS 桌面端可忽略）。 */
+  metadata?: { dsh?: RgisDshMetadata } | null
   coordinate_system?: RgisCrs | null
   crs_from_first_layer?: boolean
   maps: RgisMap[]
@@ -775,6 +786,8 @@ export interface ParsedRgisProject {
   navigate: { lng: number; lat: number; zoom: number } | null
   tableCount: number
   notices: string[]
+  /** 工程里记录的 DSH 扩展元数据（无则 undefined）。 */
+  dsh?: RgisDshMetadata
 }
 
 function isZipBuffer(buf: Uint8Array): boolean {
@@ -1091,6 +1104,21 @@ export async function parseRgisProject(
   // 相机转换
   const navigate = cameraToNavigate(targetMap.camera, targetMap.projection)
 
+  // DSH 扩展元数据（RustGIS 忽略；缺失/损坏时按无处理）
+  const metaRaw = (project as unknown as Record<string, unknown>).metadata
+  const dshRaw = metaRaw && typeof metaRaw === 'object' ? (metaRaw as { dsh?: unknown }).dsh : undefined
+  let dsh: RgisDshMetadata | undefined
+  if (dshRaw && typeof dshRaw === 'object') {
+    const m = dshRaw as Record<string, unknown>
+    dsh = {
+      ...(typeof m.savedAt === 'string' ? { savedAt: m.savedAt } : {}),
+      ...(typeof m.sessionId === 'string' ? { sessionId: m.sessionId } : {}),
+      ...(typeof m.sessionName === 'string' ? { sessionName: m.sessionName } : {}),
+      ...(typeof m.app === 'string' ? { app: m.app } : {}),
+      ...(typeof m.appVersion === 'string' ? { appVersion: m.appVersion } : {}),
+    }
+  }
+
   return {
     projectName: (typeof project.name === 'string' && project.name.trim()) ? project.name.trim() : 'RustGIS Project',
     mapName: (typeof targetMap.name === 'string' && targetMap.name.trim()) ? targetMap.name.trim() : 'Map',
@@ -1100,6 +1128,7 @@ export async function parseRgisProject(
     navigate,
     tableCount: tables.length,
     notices,
+    ...(dsh === undefined ? {} : { dsh }),
   }
 }
 
@@ -1124,6 +1153,26 @@ export interface RgisExportOptions {
   overlayServices?: OverlayService[]
   /** 可选传入 DuckDB 引擎（便于测试与物化）。 */
   duckEngine?: DuckDbEngine
+  /** 保存来源会话（写入 metadata.dsh）。 */
+  session?: { id?: string; name?: string }
+  /** 保存时间（测试可注入；缺省为当前时间）。 */
+  now?: Date
+}
+
+/** 由工程元数据构造「引用原会话」预填提示；同会话或未知来源返回 null。 */
+export function buildSessionReferencePrompt(
+  origin: RgisDshMetadata | undefined,
+  currentSessionId: string | undefined,
+  seq: number,
+): { seq: number; text: string; sessionId: string } | null {
+  if (!origin?.sessionId || origin.sessionId === currentSessionId) return null
+  const b64 = Buffer.from(origin.sessionId, 'utf8').toString('base64url')
+  const label = (origin.sessionName?.trim() || origin.sessionId).replace(/[[\]]/g, ' ')
+  return {
+    seq,
+    text: `@[${label}](dsh-session:${b64}) 原会话参考背景和地图数据已加载，请继续吧`,
+    sessionId: origin.sessionId,
+  }
 }
 
 export interface SerializedRgisProject {
@@ -1443,6 +1492,15 @@ export async function serializeRgisProject(
     format: RGIS_FORMAT,
     requires: ['project-crs'],
     name: projectName,
+    metadata: {
+      dsh: {
+        savedAt: (opts.now ?? new Date()).toISOString(),
+        ...(opts.session?.id ? { sessionId: opts.session.id } : {}),
+        ...(opts.session?.name ? { sessionName: opts.session.name } : {}),
+        app: 'dsh-duckmap',
+        appVersion: '0.2.2',
+      },
+    },
     coordinate_system: 'LonLat',
     maps: [
       {

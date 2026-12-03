@@ -3,6 +3,8 @@ import type { Map as MapLibreMap } from 'maplibre-gl'
 import styles from './webgis.module.css'
 import { sessionUrl } from './sessionUrl.js'
 import { ensure } from './chunk-loader.js'
+import { showFileEntryToast } from './file-entry.js'
+import { prefillComposerDraft } from './composer-prefill.js'
 import type { WebgisT } from './webgis-i18n.js'
 
 /** DrawToolbar（draw 懒 chunk）的 props（镜像自 DrawToolbar.tsx 实际签名）。 */
@@ -226,11 +228,18 @@ export function LayerPanel(props: {
         reader.readAsDataURL(file)
       })
       const data = dataUrl.slice(dataUrl.indexOf(',') + 1)
-      await fetch(sessionUrl(props.sessionId, '/webgis/import'), {
+      const res = await fetch(sessionUrl(props.sessionId, '/webgis/import'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ name: file.name, data, ...(mode ? { mode } : {}) }),
       })
+      // 来自其它会话的工程：把「引用原会话」预填到输入框（不自动发送）。
+      const outcome = await res.json().catch(() => null) as { referencePrompt?: { text?: string } | null } | null
+      const promptText = outcome?.referencePrompt?.text
+      if (typeof promptText === 'string' && promptText) {
+        const ok = prefillComposerDraft(props.sessionId, promptText)
+        showFileEntryToast(ok ? 'ok' : 'fail', props.t(ok ? 'project.referencePrefilled' : 'project.referencePrefillFailed'), 5000)
+      }
     } catch {
       // 导入失败靠轮询回显；如无新图层说明出错
     } finally {

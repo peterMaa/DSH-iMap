@@ -10,6 +10,7 @@ import { ensure } from './chunk-loader.js'
 import { sessionUrl } from './sessionUrl.js'
 import { postJsonReportingFailure } from './post-json.js'
 import { showFileEntryToast } from './file-entry.js'
+import { prefillComposerDraft } from './composer-prefill.js'
 import { AMAP_VEC_TILES, BASE_MAPS, baseMapAction, isGcj02Basemap, type BaseMapDef } from '../basemaps.js'
 import { gcj02ToWgs84, transformGeoJsonCoords, wgs84ToGcj02 } from '../crs-gcj02.js'
 import type { OverlayService } from '../webgis-services.js'
@@ -58,6 +59,8 @@ interface StateResponse {
   exportImage: { id: number; width: number; height: number; title?: string } | null
   /** host 发起的底图要素导出（AI 工具 webgis_export_basemap）：见新 seq → 按当前视窗提取并回传。 */
   basemapRequest: { seq: number; params: BasemapExportParams } | null
+  /** 导入其它会话工程后待预填的「引用原会话」文本（见新 seq 填入输入框，不自动发送）。 */
+  referencePrompt?: { seq: number; text: string; sessionId: string } | null
   /** 图层注册表摘要（无 geojson）：rev 变化时按 id 拉全量渲染。 */
   layers: LayerSummary[]
 }
@@ -169,6 +172,8 @@ export function MapView({
   const lastNavigateId = useRef(0)
   /** 最近一次已处理的底图要素导出请求 seq（避免同一次请求被重复执行）。 */
   const lastBasemapSeq = useRef(0)
+  /** 已处理过的「引用原会话」预填序号（避免 1s 轮询重复填草稿）。 */
+  const lastReferenceSeq = useRef(0)
   /** 最近一轮 /webgis/state 的指纹：轮询时状态没变就整轮跳过（空转零开销）。 */
   const pollFpRef = useRef('')
   const lastCaptureSeq = useRef(0)
@@ -717,6 +722,13 @@ export function MapView({
 
         // AI 底图要素导出（webgis_export_basemap）：见新 seq → 按当前视窗从矢量瓦片提取并回传。
         // 纯内存读取，无需用户确认，也就没有弹窗。
+        // AI 工具导入其它会话的工程：把「引用原会话」预填到输入框（用户确认后自己发送）。
+        if (st.referencePrompt && st.referencePrompt.seq !== lastReferenceSeq.current) {
+          lastReferenceSeq.current = st.referencePrompt.seq
+          const ok = prefillComposerDraft(sessionRef.current, st.referencePrompt.text)
+          showFileEntryToast(ok ? 'ok' : 'fail', t(ok ? 'project.referencePrefilled' : 'project.referencePrefillFailed'), 5000)
+        }
+
         if (st.basemapRequest && st.basemapRequest.seq !== lastBasemapSeq.current) {
           lastBasemapSeq.current = st.basemapRequest.seq
           void runBasemapExtract(map, st.basemapRequest)

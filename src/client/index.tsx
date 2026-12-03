@@ -18,6 +18,7 @@ import { ModeToggle } from './ModeToggle.js'
 import { WebgisConfigCard } from './WebgisConfigCard.js'
 import { installConversationFileEntry } from './file-entry.js'
 import { installWebgisLocale, WEBGIS_NS } from './webgis-i18n.js'
+import { bindComposerPrefill } from './composer-prefill.js'
 
 // cordis 服务等待：slots（槽位注册表，由 dsh-client-ui-renderer 提供）与 locale（由
 // dsh-client-locale 提供，实测 0.1.7 仍是 `.provide("locale", ...)`，名字没变）。
@@ -28,9 +29,13 @@ import { installWebgisLocale, WEBGIS_NS } from './webgis-i18n.js'
 // 那是 0.1.5 下的结论，未在 0.1.7 验证过；而 0.1.7 的有效插件（如 dsh-client-ui-settings-plugins）
 // 列的**全是真实模块名**。可疑症状：客户端整体不挂载 → 从不拉取 /webgis/state → 工具侧一律超时。
 // 现已移除该无效项。
+// 输入框预填用可选读取（ctx.get('conversation') / ctx.get('sessions')），不写进 inject：
+// 硬依赖会让客户端在服务缺失时整体不挂载，地图都会消失。
 export const inject = ['slots', 'locale']
 
 export function apply(ctx: Context): void {
+  // 绑定客户端 ctx：导入工程后把「引用原会话」文本预填进输入框（见 composer-prefill.ts）。
+  bindComposerPrefill(ctx)
   // 引导自述：客户端半区到底有没有跑起来，只有浏览器控制台知道。
   // 排障场景（0.1.7 下工具一律超时、host 侧看到 lastClientPollAt=null）需要区分
   // 「apply 没执行」/「apply 执行了但某个槽位没注册」/「槽位注册了但组件没渲染」——

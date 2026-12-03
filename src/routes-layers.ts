@@ -16,7 +16,8 @@ import { makeResultLayer, normalizeFC } from './geo-processing.js'
 import { moveLayerTo } from './layer-order.js'
 import { ingestBigGeojson, type IngestBigResult } from './duckdb-tools.js'
 import {
-  applyRgisProjectToState, isRgisFileName, parseRgisProject, serializeRgisProject,
+  applyRgisProjectToState,
+  buildSessionReferencePrompt, isRgisFileName, parseRgisProject, serializeRgisProject,
   type RgisImportMode,
 } from './rgis-project.js'
 import { readServices } from './webgis-services-io.js'
@@ -91,6 +92,13 @@ export const handleImport: RouteHandler = (req, res, _url, _pathname, sessionId,
       if (isRgisFileName(cleanName)) {
         const importMode: RgisImportMode = data.mode === 'merge' ? 'merge' : 'replace'
         const parsed = await parseRgisProject(buf, { amapKey })
+        // 若工程来自其它会话，准备好「引用原会话」文本，由客户端填入输入框（不自动发送）。
+        state.referencePrompt = buildSessionReferencePrompt(
+          parsed.dsh,
+          sessionId,
+          api.seqs.referenceSeq + 1,
+        )
+        if (state.referencePrompt) api.seqs.referenceSeq += 1
         const applied = await applyRgisProjectToState(parsed, state, sessionId, importMode, {
           seqs: api.seqs,
           dropLayerResources: api.dropLayerResources,
@@ -98,7 +106,7 @@ export const handleImport: RouteHandler = (req, res, _url, _pathname, sessionId,
           bumpActivateGis: api.bumpActivateGis,
           ingestBig: ingestBigGeojson,
         })
-        return void json(res, { ok: true, kind: 'project', ...applied })
+        return void json(res, { ok: true, kind: 'project', ...applied, referencePrompt: state.referencePrompt })
       }
 
       const ext = cleanName.toLowerCase().match(/\.(zip|shp|csv|xlsx|xls|geojson|json)$/)?.[1] ?? null
@@ -285,7 +293,7 @@ export const handleExport: RouteHandler = (_req, res, url, _pathname, _sessionId
   }
 }
 
-export const handleProjectExport: RouteHandler = (_req, res, url, _pathname, _sessionId, state, api) => {
+export const handleProjectExport: RouteHandler = (_req, res, url, _pathname, sessionId, state, api) => {
   // 一键导出工程：format=auto（默认，>10 万行未物化 DuckDB 大图层自动打包 .rgispkg，否则输出 .rgis）| rgis | rgispkg。
   return void (async () => {
     try {
@@ -300,7 +308,19 @@ export const handleProjectExport: RouteHandler = (_req, res, url, _pathname, _se
         ? { lng, lat, ...(Number.isFinite(zoom) ? { zoom } : {}) }
         : null
       const services = await readServices(api.servicesFile).catch(() => [])
+      // 会话标题（用于工程元数据/导入时的引用提示）；取不到就留空，回退 session id。
+      let sessionName = ''
+      if (sessionId) {
+        try {
+          const q = (api.ctx as unknown as {
+            sessionQuery?: { readTitle?: (id: string) => Promise<{ title?: unknown } | undefined> }
+          }).sessionQuery
+          const snap = await q?.readTitle?.(sessionId)
+          if (typeof snap?.title === 'string') sessionName = snap.title
+        } catch { /* 标题不可用不影响导出 */ }
+      }
       const out = await serializeRgisProject(state, {
+        session: sessionId ? { id: sessionId, name: sessionName } : undefined,
         projectName: rawName,
         format,
         viewport,
