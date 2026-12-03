@@ -896,7 +896,7 @@ export function MapView({
     if (!viewInfo) return
     setViewEditError(false)
     setViewEditor({
-      zoom: String(Math.round(viewInfo.zoom)),
+      zoom: viewInfo.zoom.toFixed(1),
       lng: String(Number(viewInfo.lng.toFixed(6))),
       lat: String(Number(viewInfo.lat.toFixed(6))),
     })
@@ -1072,7 +1072,7 @@ export function MapView({
           }}
         >
           <span className={styles.mapInfoItem}>
-            {t('mapinfo.zoom')} <b>{Math.round(viewInfo.zoom)}</b>
+            {t('mapinfo.zoom')} <b>{viewInfo.zoom.toFixed(1)}</b>
           </span>
           <span className={styles.mapInfoItem}>
             {t('mapinfo.lng')} {fmtCoord(viewInfo.lng, viewInfo.zoom)}
