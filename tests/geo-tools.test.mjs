@@ -75,7 +75,7 @@ test('registerGeoTools：经 inject 注册全局工具纪律系统提示段（#6
   }
   registerGeoTools(ctx, () => ({ layers: [] }))
   assert.equal(sections.length, 1)
-  assert.equal(sections[0].name, 'webgis:tool-discipline')
+  assert.equal(sections[0].name, 'dsh-duckmap:tool-discipline')
   assert.equal(sections[0].order, 150)
   assert.match(sections[0].text, /工具使用纪律/)
   assert.match(sections[0].text, /连续失败 ≥2 次/)

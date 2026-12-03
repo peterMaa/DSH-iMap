@@ -1786,8 +1786,12 @@
 .layerResizeHandle:hover { opacity: 1; }
 .layerPanelResizing { user-select: none; }
 
-/* 折叠态：带文字的紧凑胶囊（比无文字方块更易识别） */
+/* 折叠态：固定停靠在左上角指北针控件下方（不参与拖动，避免跑出视野后找不回来） */
 .layerPanelPill {
+  position: absolute;
+  left: 12px;
+  top: 112px;
+  z-index: 21;
   appearance: none;
   display: inline-flex;
   align-items: center;

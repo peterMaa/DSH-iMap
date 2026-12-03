@@ -142,7 +142,7 @@ const zh = {
   'entry.loadOk': '已上图：{msg}',
   'entry.loadFail': '上图失败：{msg}',
   // ---- RustGIS 工程导入 / 导出 ----
-  'project.saveBtn': '保存工程',
+  'project.saveBtn': '保存',
   'project.saveTitle': '一键导出当前地图为 .rgis 工程（含超过 10 万行的 DuckDB 未物化大图层时自动打包为 .rgispkg）',
   'project.openTitle': '打开工程文件',
   'project.openDesc': '即将打开工程「{name}」，请选择加载方式：',

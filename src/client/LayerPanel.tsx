@@ -370,14 +370,13 @@ export function LayerPanel(props: {
   }
 
   if (!open) {
-    // 折叠态：仅一个可拖动悬浮图标
+    // 折叠态：固定停靠在左上角指北针控件（NavigationControl）下方，像「测量」一样常驻可点。
+    // 不参与拖动：拖动位置会让按钮跑出视野/被地图控件遮挡，导致"收起后找不回来"。
     return (
       <button
         type="button"
         className={styles.layerPanelPill}
-        style={{ left: (pos ?? PANEL_POS_DEFAULT).x, top: (pos ?? PANEL_POS_DEFAULT).y }}
-        onPointerDown={startDrag}
-        onClick={() => clickIfNotDragged(() => setOpen(true))}
+        onClick={() => setOpen(true)}
         title={props.t('layer.panelIconTitle')}
       >
         <LayersIcon />

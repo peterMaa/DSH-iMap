@@ -42,7 +42,7 @@ export function registerGeoTools(
   // #6 工具约束纪律：注册为全局系统提示段（order 150 ∈ 工具引导 100–199），所有 agent 组装提示词时都带上。
   // 插件级 ctx 作用域 → 全局生效；防 AI 幻觉工具名、假装执行、以及"尝试-失败-再尝试"死循环。
   const discipline = {
-    name: 'webgis:tool-discipline',
+    name: 'dsh-duckmap:tool-discipline',
     order: 150,
     text: [
       '【工具使用纪律】',
