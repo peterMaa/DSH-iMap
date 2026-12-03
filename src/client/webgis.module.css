@@ -1180,12 +1180,42 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  pointer-events: none;
+  /* 双击可编辑：需要接收指针事件（只占底部很小一条，不挡地图主要操作） */
+  pointer-events: auto;
+  cursor: default;
+  user-select: none;
 }
 
 .mapInfoItem b {
   color: #e7ecf3;
   font-weight: 600;
+}
+
+/* 状态条编辑态输入框：紧凑、等宽数字、非法值红框 */
+.mapInfoInput {
+  width: 9.5ch;
+  margin-left: 4px;
+  padding: 1px 4px;
+  border: 1px solid #3b82f6;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.32);
+  color: #e7ecf3;
+  font: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.mapInfoInputZoom {
+  width: 4.5ch;
+}
+
+.mapInfoInput:focus {
+  border-color: #f59e0b;
+}
+
+.mapInfoInvalid {
+  border-color: #f87171;
 }
 
 /* 测距按钮（左下工具簇，与底图切换器同风格；激活态琥珀高亮） */

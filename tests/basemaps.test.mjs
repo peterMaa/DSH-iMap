@@ -84,3 +84,20 @@ test('baseMapAction: 注记层有无匹配才 setTiles，不匹配整样式重�
   assert.deepEqual(baseMapAction(amapImg, true, false), { kind: 'setStyleRaster', url: amapImg.url, labelUrl: amapImg.labelUrl })
   assert.deepEqual(baseMapAction(esri, true, true), { kind: 'setStyleRaster', url: esri.url })
 })
+
+
+test('底图精简：矢量 3 个（高德地图/天地图/OSM Liberty），影像 3 个（高德影像/天地图影像/Esri影像）', () => {
+  const vec = BASE_MAPS.filter((d) => d.category === '矢量').map((d) => d.id)
+  const img = BASE_MAPS.filter((d) => d.category === '影像').map((d) => d.id)
+  assert.deepEqual(vec, ['default', 'tianditu-vec', 'openfreemap-liberty'], '矢量分组顺序与数量')
+  assert.deepEqual(img, ['amap-img', 'tianditu-img', 'esri-imagery'], '影像分组顺序与数量')
+  assert.ok(!BASE_MAPS.some((d) => d.id === 'amap-light' || /商务/.test(d.name)), '已删除高德商务浅色')
+
+  const names = Object.fromEntries(BASE_MAPS.map((d) => [d.id, d.name]))
+  assert.equal(names.default, '高德地图')
+  assert.equal(names['tianditu-vec'], '天地图')
+  assert.equal(names['openfreemap-liberty'], 'OSM Liberty')
+  assert.equal(names['amap-img'], '高德影像')
+  assert.equal(names['tianditu-img'], '天地图影像')
+  assert.equal(names['esri-imagery'], 'Esri影像')
+})

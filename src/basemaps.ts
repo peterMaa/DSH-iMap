@@ -1,15 +1,13 @@
 /**
  * 底图目录 + 切换决策（纯函数，host 侧编译，客户端经 bundle 边界复用）。
  *
- * 默认底图为高德标准地图（国内秒开、中文街道/POI 详尽，GCJ-02 坐标系由客户端自动与全栈 WGS-84 双向对齐）；
- * 同时提供高德商务浅色（适合叠加专题设色与热力图）、高德卫星影像（含路网注记）、天地图矢量/影像、
- * OpenFreeMap Liberty（标准矢量瓦片，供底图要素提取使用）及 Esri 全球影像。
+ * 矢量底图保留 3 个：高德地图（默认）、天地图、OSM Liberty（标准矢量瓦片，供底图要素提取使用）；
+ * 影像底图 3 个：高德影像（含路网注记）、天地图影像、Esri 影像。
+ * 高德系列为 GCJ-02，其余为 WGS-84，客户端自动与全栈 WGS-84 双向对齐。
  */
 
 /** 高德标准电子地图瓦片（style=8 标准道路与 POI，scale=2 高分屏清晰）。 */
 export const AMAP_VEC_TILES = 'https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x={x}&y={y}&z={z}'
-/** 高德简版浅色街道瓦片（style=7 降噪浅底，适合承载热力图与分级专题图）。 */
-export const AMAP_LIGHT_TILES = 'https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=7&x={x}&y={y}&z={z}'
 /** 高德卫星影像底图瓦片（style=6 纯影像）与路网地名注记瓦片（style=8 透明注记层）。 */
 export const AMAP_IMG_TILES = 'https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}'
 export const AMAP_IMG_LABEL_TILES = 'https://webst01.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}'
@@ -46,15 +44,14 @@ export const TIANDITU_IMG_TILES = 'https://t0.tianditu.gov.cn/DataServer?T=img_w
 export const TIANDITU_CIA_TILES = 'https://t0.tianditu.gov.cn/DataServer?T=cia_w&x={x}&y={y}&l={z}&tk={tk}'
 
 export const BASE_MAPS: BaseMapDef[] = [
-  // ---- 矢量（街道 / 矢量瓦片样式） ----
-  { id: 'default', name: '高德标准地图（默认）', category: '矢量', kind: 'raster', url: '', crs: 'GCJ02', tileSize: 256, attribution: '© 高德地图' },
-  { id: 'amap-light', name: '高德商务浅色', category: '矢量', kind: 'raster', url: AMAP_LIGHT_TILES, crs: 'GCJ02', tileSize: 256, attribution: '© 高德地图' },
-  { id: 'openfreemap-liberty', name: 'OpenFreeMap Liberty', category: '矢量', kind: 'style', url: 'https://tiles.openfreemap.org/styles/liberty', crs: 'WGS84' },
-  { id: 'tianditu-vec', name: '天地图矢量', category: '矢量', kind: 'raster', url: TIANDITU_VEC_TILES, labelUrl: TIANDITU_CVA_TILES, crs: 'WGS84', tileSize: 256, attribution: '© 天地图' },
-  // ---- 影像（光栅卫星） ----
-  { id: 'amap-img', name: '高德卫星影像', category: '影像', kind: 'raster', url: AMAP_IMG_TILES, labelUrl: AMAP_IMG_LABEL_TILES, crs: 'GCJ02', tileSize: 256, attribution: '© 高德地图' },
+  // ---- 矢量（街道 / 矢量瓦片样式）：高德地图 → 天地图 → OSM Liberty ----
+  { id: 'default', name: '高德地图', category: '矢量', kind: 'raster', url: '', crs: 'GCJ02', tileSize: 256, attribution: '© 高德地图' },
+  { id: 'tianditu-vec', name: '天地图', category: '矢量', kind: 'raster', url: TIANDITU_VEC_TILES, labelUrl: TIANDITU_CVA_TILES, crs: 'WGS84', tileSize: 256, attribution: '© 天地图' },
+  { id: 'openfreemap-liberty', name: 'OSM Liberty', category: '矢量', kind: 'style', url: 'https://tiles.openfreemap.org/styles/liberty', crs: 'WGS84' },
+  // ---- 影像（光栅卫星）：高德影像 → 天地图影像 → Esri影像 ----
+  { id: 'amap-img', name: '高德影像', category: '影像', kind: 'raster', url: AMAP_IMG_TILES, labelUrl: AMAP_IMG_LABEL_TILES, crs: 'GCJ02', tileSize: 256, attribution: '© 高德地图' },
   { id: 'tianditu-img', name: '天地图影像', category: '影像', kind: 'raster', url: TIANDITU_IMG_TILES, labelUrl: TIANDITU_CIA_TILES, crs: 'WGS84', tileSize: 256, attribution: '© 天地图' },
-  { id: 'esri-imagery', name: 'Esri 全球影像', category: '影像', kind: 'raster', url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', crs: 'WGS84', tileSize: 256 },
+  { id: 'esri-imagery', name: 'Esri影像', category: '影像', kind: 'raster', url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', crs: 'WGS84', tileSize: 256 },
 ]
 
 /** 判断底图是否采用 GCJ-02 坐标系（含用户未自定义覆盖 baseTileUrl 时的 default 高德底图）。 */

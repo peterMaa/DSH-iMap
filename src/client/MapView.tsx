@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ComponentType } from 'react'
+import { useEffect, useRef, useState, type ComponentType, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import maplibregl from 'maplibre-gl'
 import type { GeoJSONSource, Map as MapLibreMap, MapGeoJSONFeature, Point, RasterTileSource } from 'maplibre-gl'
 import styles from './webgis.module.css'
@@ -11,6 +11,7 @@ import { sessionUrl } from './sessionUrl.js'
 import { postJsonReportingFailure } from './post-json.js'
 import { showFileEntryToast } from './file-entry.js'
 import { prefillComposerDraft } from './composer-prefill.js'
+import { parseViewportInput } from './viewport-input.js'
 import { AMAP_VEC_TILES, BASE_MAPS, baseMapAction, isGcj02Basemap, type BaseMapDef } from '../basemaps.js'
 import { gcj02ToWgs84, transformGeoJsonCoords, wgs84ToGcj02 } from '../crs-gcj02.js'
 import type { OverlayService } from '../webgis-services.js'
@@ -194,8 +195,14 @@ export function MapView({
   const [attrLayer, setAttrLayer] = useState<LayerSummary | null>(null)
   /** 出图弹窗开关。 */
   const [exportOpen, setExportOpen] = useState(false)
-  /** 底部状态条：当前缩放级别 + 视窗四至（西/南/东/北），move/zoom 结束后刷新；null = 地图未就绪前不显示。 */
-  const [viewInfo, setViewInfo] = useState<{ zoom: number; w: number; s: number; e: number; n: number } | null>(null)
+  /** 底部状态条：当前缩放级别 + 中心点（WGS-84），move/zoom 结束后刷新；null = 地图未就绪前不显示。 */
+  const [viewInfo, setViewInfo] = useState<{ zoom: number; lng: number; lat: number } | null>(null)
+  /** 双击状态条后的编辑草稿（三输入框）；null = 只读态。 */
+  const [viewEditor, setViewEditor] = useState<{ zoom: string; lng: string; lat: string } | null>(null)
+  /** 编辑校验失败的提示（非法数字）。 */
+  const [viewEditError, setViewEditError] = useState(false)
+  /** host 下发的默认底图瓦片（用于把默认项显示为「自定义底图」）。 */
+  const [hostBaseTileUrl, setHostBaseTileUrl] = useState('')
 
   // ---- 测量：点击加点沿折线测长；点回起点闭合 → 同时给周长+面积；自动吸附图层点。只读，不落地成图层。 ----
   // 测量工具（状态 + 地图交互）内聚在 hook 里；本组件只做事件委托与 readout 渲染。
@@ -314,12 +321,11 @@ export function MapView({
     ;(window as unknown as Record<string, unknown>).__webgisMap = map
     ;(window as unknown as Record<string, unknown>).__webgisBasemapCrs = isGcj02Ref.current ? 'GCJ02' : 'WGS84'
     map.addControl(new maplibregl.NavigationControl(), 'top-left')
-    // 底部状态条：当前缩放 + 视窗范围（统一还原为标准 WGS-84 经纬度展示）。
+    // 底部状态条：当前缩放 + 中心点（统一还原为标准 WGS-84 经纬度展示）。
     const syncViewInfo = (): void => {
-      const b = map.getBounds()
-      const [w, s] = isGcj02Ref.current ? gcj02ToWgs84(b.getWest(), b.getSouth()) : [b.getWest(), b.getSouth()]
-      const [e, n] = isGcj02Ref.current ? gcj02ToWgs84(b.getEast(), b.getNorth()) : [b.getEast(), b.getNorth()]
-      setViewInfo({ zoom: map.getZoom(), w, s, e, n })
+      const c = map.getCenter()
+      const [lng, lat] = isGcj02Ref.current ? gcj02ToWgs84(c.lng, c.lat) : [c.lng, c.lat]
+      setViewInfo({ zoom: map.getZoom(), lng, lat })
     }
     map.on('load', () => {
       map.resize()
@@ -735,6 +741,7 @@ export function MapView({
         }
 
         stBaseTileUrlRef.current = st.baseTileUrl
+        setHostBaseTileUrl((prev) => (prev === st.baseTileUrl ? prev : st.baseTileUrl))
         stTiandituKeyRef.current = st.tiandituKey ?? ''
         // 状态没变 → 整轮跳过（图层同步/导航/捕获全由状态驱动，相同就没有可做的工作）。
         // 长时间挂机时每 1s 轮询只做一次 JSON 序列化比较，不再触发 syncLayers/重渲染/重复请求处理，
@@ -884,6 +891,48 @@ export function MapView({
     }
   }, [])
 
+  /** 进入状态条编辑态：用当前取整缩放与中心点作为初值。 */
+  const startViewEdit = (): void => {
+    if (!viewInfo) return
+    setViewEditError(false)
+    setViewEditor({
+      zoom: String(Math.round(viewInfo.zoom)),
+      lng: String(Number(viewInfo.lng.toFixed(6))),
+      lat: String(Number(viewInfo.lat.toFixed(6))),
+    })
+  }
+
+  const cancelViewEdit = (): void => {
+    setViewEditor(null)
+    setViewEditError(false)
+  }
+
+  /** 回车应用：缩放取整 + 1–22 钳制，经纬度作为 WGS-84 中心点（高德底图内部转 GCJ-02）。 */
+  const applyViewEdit = (): void => {
+    if (!viewEditor) return
+    const parsed = parseViewportInput(viewEditor)
+    if (!parsed) {
+      setViewEditError(true)
+      return
+    }
+    const map = mapRef.current
+    if (map) {
+      const [lng, lat] = isGcj02Ref.current ? wgs84ToGcj02(parsed.lng, parsed.lat) : [parsed.lng, parsed.lat]
+      map.jumpTo({ center: [lng, lat], zoom: parsed.zoom })
+    }
+    cancelViewEdit()
+  }
+
+  const onViewEditKey = (e: ReactKeyboardEvent<HTMLInputElement>): void => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      applyViewEdit()
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      cancelViewEdit()
+    }
+  }
+
   return (
     <div className={styles.mapView}>
       <div ref={containerRef} className={styles.mapViewCanvas} />
@@ -900,6 +949,7 @@ export function MapView({
           baseMap={baseMap}
           tiandituKey={tiandituKey}
           tiandituServices={tiandituServices}
+          defaultCustom={hostBaseTileUrl !== '' && !/autonavi\.com|amap\.com/i.test(hostBaseTileUrl)}
           onSwitch={async (def) => {
             const map = mapRef.current
             const prevGcj = isGcj02Ref.current
@@ -967,19 +1017,71 @@ export function MapView({
           )}
         </div>
       )}
-      {viewInfo && (
-        <div className={styles.mapViewportInfo} title={t('mapinfo.title')}>
+      {viewInfo && (viewEditor ? (
+        <div
+          className={styles.mapViewportInfo}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onBlur={(e) => {
+            // 焦点离开整个状态条才取消；在三个输入框间切换不打断编辑。
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) cancelViewEdit()
+          }}
+        >
           <span className={styles.mapInfoItem}>
-            {t('mapinfo.zoom')} <b>{viewInfo.zoom.toFixed(1)}</b>
+            {t('mapinfo.zoom')}
+            <input
+              className={`${styles.mapInfoInput} ${styles.mapInfoInputZoom}${viewEditError ? ` ${styles.mapInfoInvalid}` : ''}`}
+              autoFocus
+              value={viewEditor.zoom}
+              onChange={(e) => setViewEditor((v) => (v ? { ...v, zoom: e.target.value } : v))}
+              onKeyDown={onViewEditKey}
+              inputMode="decimal"
+              aria-label={t('mapinfo.zoom')}
+            />
           </span>
           <span className={styles.mapInfoItem}>
-            {t('mapinfo.lng')} {fmtCoord(viewInfo.w, viewInfo.zoom)} ~ {fmtCoord(viewInfo.e, viewInfo.zoom)}
+            {t('mapinfo.lng')}
+            <input
+              className={`${styles.mapInfoInput}${viewEditError ? ` ${styles.mapInfoInvalid}` : ''}`}
+              value={viewEditor.lng}
+              onChange={(e) => setViewEditor((v) => (v ? { ...v, lng: e.target.value } : v))}
+              onKeyDown={onViewEditKey}
+              inputMode="decimal"
+              aria-label={t('mapinfo.lng')}
+            />
           </span>
           <span className={styles.mapInfoItem}>
-            {t('mapinfo.lat')} {fmtCoord(viewInfo.s, viewInfo.zoom)} ~ {fmtCoord(viewInfo.n, viewInfo.zoom)}
+            {t('mapinfo.lat')}
+            <input
+              className={`${styles.mapInfoInput}${viewEditError ? ` ${styles.mapInfoInvalid}` : ''}`}
+              value={viewEditor.lat}
+              onChange={(e) => setViewEditor((v) => (v ? { ...v, lat: e.target.value } : v))}
+              onKeyDown={onViewEditKey}
+              inputMode="decimal"
+              aria-label={t('mapinfo.lat')}
+            />
           </span>
         </div>
-      )}
+      ) : (
+        <div
+          className={styles.mapViewportInfo}
+          title={t('mapinfo.editHint')}
+          onDoubleClick={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            startViewEdit()
+          }}
+        >
+          <span className={styles.mapInfoItem}>
+            {t('mapinfo.zoom')} <b>{Math.round(viewInfo.zoom)}</b>
+          </span>
+          <span className={styles.mapInfoItem}>
+            {t('mapinfo.lng')} {fmtCoord(viewInfo.lng, viewInfo.zoom)}
+          </span>
+          <span className={styles.mapInfoItem}>
+            {t('mapinfo.lat')} {fmtCoord(viewInfo.lat, viewInfo.zoom)}
+          </span>
+        </div>
+      ))}
       <LayerPanel
         layers={layers}
         sessionId={sessionId}
