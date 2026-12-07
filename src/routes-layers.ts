@@ -300,7 +300,7 @@ export const handleProjectExport: RouteHandler = (_req, res, url, _pathname, ses
       const rawFmt = url.searchParams.get('format') ?? 'auto'
       const format: 'auto' | 'rgis' | 'rgispkg' =
         rawFmt === 'rgis' || rawFmt === 'rgispkg' ? rawFmt : 'auto'
-      const rawName = (url.searchParams.get('name') ?? '').trim() || 'IMap-Project'
+      const rawName = (url.searchParams.get('name') ?? '').trim() || 'DuckMap-Project'
       const lng = Number(url.searchParams.get('lng'))
       const lat = Number(url.searchParams.get('lat'))
       const zoom = Number(url.searchParams.get('zoom'))

@@ -72,7 +72,7 @@ test('内置中国省市区县离线匹配与高德政区 polyline 解析', () =
 })
 
 test('Excel (.xlsx) 解析：自动跳过说明页与合并大标题行、识别中文经纬度列并过滤合计行', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'imap-xlsx-'))
+  const dir = mkdtempSync(join(tmpdir(), 'duckmap-xlsx-'))
   const xlsxPath = join(dir, '宁夏重点项目经纬度表.xlsx')
   const buf = buildXlsxBuffer([
     {
@@ -106,7 +106,7 @@ test('Excel (.xlsx) 解析：自动跳过说明页与合并大标题行、识别
 })
 
 test('无经纬度业务 Excel：纯省市区统计表自动转面（Polygon），详细地址表自动转点（Point）', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'imap-nocrd-'))
+  const dir = mkdtempSync(join(tmpdir(), 'duckmap-nocrd-'))
 
   // 1) 政区统计表 → 自动转 Polygon 面图层
   const regionXlsx = join(dir, '宁夏各地市算力规模.xlsx')
@@ -181,7 +181,7 @@ test('GIS小助手 (GIS-Assistant) Skill 注册与配套预检/地理编码工�
   assert.ok(GIS_ASSISTANT_SKILL_CONTENT.includes('ask_user_question'))
 
   // 验证 inspectFileForGis 零副作用预检
-  const dir = mkdtempSync(join(tmpdir(), 'imap-inspect-'))
+  const dir = mkdtempSync(join(tmpdir(), 'duckmap-inspect-'))
   const file = join(dir, 'test.xlsx')
   writeFileSync(
     file,

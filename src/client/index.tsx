@@ -57,7 +57,7 @@ export function apply(ctx: Context): void {
   //   「register into settings.plugins.tab with an id, an order, and a localized label;
   //     a lone contribution renders as the page itself.」
   // 所以这里从「注册一张卡」改为「注册一个 tab」。同页还有内置的只读清单 tab，因此实际会显示成
-  // 一排 tab（清单 + IMap）。
+  // 一排 tab（清单 + DuckMap）。
   //
   // label 是**注册方自己本地化好的文本**，不是词典键（ui-settings 的槽注释：
   // "label (registrant-localized tab text)"）。取语言中立的 'DuckMap'，

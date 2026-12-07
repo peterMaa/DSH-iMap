@@ -168,7 +168,7 @@ export function registerRgisProjectTools(ctx: Context, deps: RgisToolDeps): void
       + 'format="auto"（默认）输出单文件 .rgis，仅当存在超过 10 万行的未物化 DuckDB 大图层时自动打包为 .rgispkg。',
     parameters: {
       path: { type: 'string', description: '目标保存路径（可省略，默认保存到当前工作目录下 <name>.rgis 或 .rgispkg）' },
-      name: { type: 'string', description: '工程名称（缺省用 "IMap Project"）' },
+      name: { type: 'string', description: '工程名称（缺省用 "DuckMap Project"）' },
       format: { type: 'string', description: "导出格式：'auto'（默认，大图层自动 .rgispkg）| 'rgis' | 'rgispkg'" },
     },
     output: {
@@ -196,7 +196,7 @@ export function registerRgisProjectTools(ctx: Context, deps: RgisToolDeps): void
         const services = await readServices(deps.servicesFile).catch(() => [])
         const reqFmt: 'auto' | 'rgis' | 'rgispkg' =
           args.format === 'rgis' || args.format === 'rgispkg' ? args.format : 'auto'
-        const name = (typeof args.name === 'string' && args.name.trim()) ? args.name.trim() : 'IMap Project'
+        const name = (typeof args.name === 'string' && args.name.trim()) ? args.name.trim() : 'DuckMap Project'
         // 写入来源会话元数据（保存时间由 serialize 生成；标题取不到则回退 session id）。
         const sessionId = exec.agent?.id
         let sessionName = ''

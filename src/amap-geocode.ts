@@ -423,7 +423,7 @@ export async function resolveRowsToGeoFeatures(
     throw new Error(
       amapKey
         ? '地址与省市区匹配均未解析出有效位置，请检查地址列内容'
-        : '内置离线省市区县库未能匹配该细粒度地址；请在「设置 → 插件 → IMap → 高德开放平台」填写 Web 服务 Key 以启用街道/POI 级地理编码',
+        : '内置离线省市区县库未能匹配该细粒度地址；请在「设置 → 插件 → DuckMap → 高德开放平台」填写 Web 服务 Key 以启用街道/POI 级地理编码',
     )
   }
   const srcDesc = usedAmapApi && usedOfflineFallback

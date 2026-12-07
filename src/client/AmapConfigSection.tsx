@@ -10,7 +10,7 @@ interface AmapView {
 }
 
 /**
- * IMap 设置卡片内的「高德开放平台」子区：配置 Web 服务 API Key（用于精细门牌/POI 地址地理编码与行政区精确边界拉取）。
+ * DuckMap 设置卡片内的「高德开放平台」子区：配置 Web 服务 API Key（用于精细门牌/POI 地址地理编码与行政区精确边界拉取）。
  * 高德瓦片底图开箱免 Key 即用；本 Key 专供地址上图（Geocoding）与政区多边形检索使用，存于 DSH 凭据存储。
  */
 export function AmapConfigSection({ t }: { t: WebgisT }): JSX.Element {

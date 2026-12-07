@@ -160,7 +160,7 @@ Settings → Plugins → the **dsh-duckmap** tab, or the plugin row config in
 | DuckDB thresholds and memory limit | Sampling and memory behavior for large layers |
 
 Passwords are handed to DSH's credential store rather than written to disk in
-plaintext. Tianditu is configured under Settings → Plugins → **IMap** → 天地图:
+plaintext. Tianditu is configured under Settings → Plugins → **DuckMap** → 天地图:
 choose the vector and/or imagery service and enter your key from
 [console.tianditu.gov.cn](https://console.tianditu.gov.cn). The key is stored in
 DSH's credential store and the settings page shows only its first 4 and last 4

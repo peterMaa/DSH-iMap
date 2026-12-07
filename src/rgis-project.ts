@@ -5,8 +5,8 @@
  * crates/map/src/lib.rs、crates/map/src/symbology.rs）：
  * - .rgis / .rgisx：单 UTF-8 JSON 文档；
  * - .rgispkg：ZIP 归档容器（内含 .rgis 工程 JSON 及外部大图层/附属文件）；
- * - 图层叠放顺序：RustGIS index 0 在最顶层 ↔ DSH-iMap 数组末尾在最顶层（导入导出双向反转）；
- * - 分级专题断点：RustGIS Graduated.breaks 存 k 个每级上界 ↔ DSH-iMap ThematicSpec.breaks 存 k-1 个内部分界点；
+ * - 图层叠放顺序：RustGIS index 0 在最顶层 ↔ DSH-DuckMap 数组末尾在最顶层（导入导出双向反转）；
+ * - 分级专题断点：RustGIS Graduated.breaks 存 k 个每级上界 ↔ DSH-DuckMap ThematicSpec.breaks 存 k-1 个内部分界点；
  * - 混合几何：导出时按 Point / Polyline / Polygon 自动拆分（无几何属性行写入 Project.tables）；
  * - 凭据安全：导出自动剥离瓦片 URL 中的私有密钥参数与 Basic Auth；本地导入拒绝 ../ 路径穿越。
  */
@@ -751,7 +751,7 @@ export function checkRgisHeader(doc: Record<string, unknown>, strictCapabilities
   }
 }
 
-// ---- 导入（.rgis / .rgisx / .rgispkg → DSH-iMap 结构） ----
+// ---- 导入（.rgis / .rgisx / .rgispkg → DSH-DuckMap 结构） ----
 
 export interface RgisImportOptions {
   /** 工程文件所在宿主机目录（用于解析本地相对路径流式图层）。 */
@@ -794,7 +794,7 @@ function isZipBuffer(buf: Uint8Array): boolean {
   return buf.byteLength >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04
 }
 
-/** 将 RustGIS Renderer 转为 DSH-iMap 图层样式与专题配色。 */
+/** 将 RustGIS Renderer 转为 DSH-DuckMap 图层样式与专题配色。 */
 function applyRgisRenderer(
   renderer: RgisRenderer | undefined,
   geomType: RgisGeometryType,
@@ -828,7 +828,7 @@ function applyRgisRenderer(
     const symbols = Array.isArray(g.symbols) ? g.symbols : []
     const colors = symbols.map((s) => symbolShownHex(s, geomType, fallback))
     const rawBreaks = Array.isArray(g.breaks) ? g.breaks.filter(Number.isFinite) : []
-    // RustGIS breaks 有 k 个上界，DSH-iMap ThematicSpec.breaks 存 k-1 个内部分界点
+    // RustGIS breaks 有 k 个上界，DSH-DuckMap ThematicSpec.breaks 存 k-1 个内部分界点
     const internalBreaks = colors.length > 1
       ? rawBreaks.slice(0, colors.length - 1)
       : []
@@ -958,7 +958,7 @@ async function loadExternalLayerSource(
   return null
 }
 
-/** 解析 .rgis / .rgisx / .rgispkg 内容为标准化的 DSH-iMap 导入结构。 */
+/** 解析 .rgis / .rgisx / .rgispkg 内容为标准化的 DSH-DuckMap 导入结构。 */
 export async function parseRgisProject(
   input: Uint8Array | Buffer | string,
   opts: RgisImportOptions = {},
@@ -1013,7 +1013,7 @@ export async function parseRgisProject(
 
   const targetMap = maps[mapIdx] ?? { name: 'Map', layers: [] }
   const rgisLayers = Array.isArray(targetMap.layers) ? targetMap.layers : []
-  // 关键：RustGIS index 0 在最顶层；DSH-iMap 数组末尾在最顶层，因此反转顺序！
+  // 关键：RustGIS index 0 在最顶层；DSH-DuckMap 数组末尾在最顶层，因此反转顺序！
   const orderedLayers = [...rgisLayers].reverse()
   const outLayers: ParsedRgisLayer[] = []
 
@@ -1132,7 +1132,7 @@ export async function parseRgisProject(
   }
 }
 
-// ---- 导出（DSH-iMap WebgisState → .rgis / .rgispkg） ----
+// ---- 导出（DSH-DuckMap WebgisState → .rgis / .rgispkg） ----
 
 /**
  * 是否需要自动升级为 .rgispkg 离线包：
@@ -1275,7 +1275,7 @@ function layerToRgisRenderer(
       const maxVal = vals.length > 0
         ? Math.max(...vals)
         : (th.breaks.length > 0 ? th.breaks[th.breaks.length - 1]! : minVal)
-      // DSH-iMap 有 k-1 个分界点，RustGIS Graduated 需要 k 个每级上界
+      // DSH-DuckMap 有 k-1 个分界点，RustGIS Graduated 需要 k 个每级上界
       const rgisBreaks = [...th.breaks, Math.max(maxVal, th.breaks[th.breaks.length - 1] ?? maxVal)]
       const symbols = th.colors.map((c) =>
         makeRgisSymbol(geomType, c, undefined, layer.pointRadius, layer.pointStrokeWidth),
@@ -1344,12 +1344,12 @@ function sanitizeFileSegment(raw: string, fallback: string): string {
   return cleaned.slice(0, 64) || fallback
 }
 
-/** 将当前 DSH-iMap 会话状态序列化为符合 RustGIS Format 2 的 .rgis JSON（或自动升级为 .rgispkg ZIP）。 */
+/** 将当前 DSH-DuckMap 会话状态序列化为符合 RustGIS Format 2 的 .rgis JSON（或自动升级为 .rgispkg ZIP）。 */
 export async function serializeRgisProject(
   state: Pick<WebgisState, 'layers' | 'navigate'>,
   opts: RgisExportOptions = {},
 ): Promise<SerializedRgisProject> {
-  const projectName = (opts.projectName ?? '').trim() || 'IMap Project'
+  const projectName = (opts.projectName ?? '').trim() || 'DuckMap Project'
   const mapName = (opts.mapName ?? '').trim() || 'Map'
   const requestedFormat = opts.format ?? 'auto'
   const effectiveFormat: 'rgis' | 'rgispkg' = requestedFormat === 'auto'
@@ -1363,7 +1363,7 @@ export async function serializeRgisProject(
   let nextLayerId = 1
   let nextTableId = 1
 
-  // 关键：DSH-iMap 数组末尾在最顶层；RustGIS index 0 在最顶层，因此反转顺序！
+  // 关键：DSH-DuckMap 数组末尾在最顶层；RustGIS index 0 在最顶层，因此反转顺序！
   const topToBottom = [...state.layers].reverse()
   const engine = opts.duckEngine ?? (topToBottom.some((l) => l.duckTable) ? getDuckDb() : null)
 

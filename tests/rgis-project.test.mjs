@@ -109,7 +109,7 @@ test('parseRgisProject：解析 RustGIS Format 2（含 Graduated 断点 k→k-1�
   const parsed = await parseRgisProject(JSON.stringify(sample))
   assert.equal(parsed.projectName, 'Earthquakes & Roads')
   assert.equal(parsed.layers.length, 2)
-  // DSH-iMap 数组末尾在最顶层 → BottomPoly 在前，TopPoints 在后
+  // DSH-DuckMap 数组末尾在最顶层 → BottomPoly 在前，TopPoints 在后
   assert.equal(parsed.layers[0].name, 'BottomPoly')
   assert.equal(parsed.layers[0].visible, false)
   assert.equal(parsed.layers[0].thematic?.method, 'category')
@@ -123,7 +123,7 @@ test('parseRgisProject：解析 RustGIS Format 2（含 Graduated 断点 k→k-1�
   assert.equal(parsed.layers[1].visible, true)
   assert.equal(parsed.layers[1].pointRadius, 4)
   assert.equal(parsed.layers[1].thematic?.method, 'jenks')
-  // RustGIS k=2 上界 → DSH-iMap k-1=1 分界点
+  // RustGIS k=2 上界 → DSH-DuckMap k-1=1 分界点
   assert.deepEqual(parsed.layers[1].thematic?.breaks, [24])
   assert.deepEqual(parsed.layers[1].thematic?.colors, ['#fff3d6', '#8e1b3a'])
   assert.equal(parsed.layers[1].geojson.features[0].properties.depth_km, 24)

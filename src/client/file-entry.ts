@@ -12,7 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { sessionUrl } from './sessionUrl.js'
 import { webgisModeStore } from './webgisMode.js'
 
-export const IMAP_DRAG_MIME = 'application/x-dsh-duckmap-file'
+export const DuckMap_DRAG_MIME = 'application/x-dsh-duckmap-file'
 const DSH_FILE_DRAG_MIME = 'application/x-dsh-file'
 
 /** 支持通过右键「用 GIS 窗口打开」及拖拽直接上图的文件扩展名。 */
@@ -247,7 +247,7 @@ export function hasFileDragPayload(dt: DataTransfer | null | undefined): boolean
   const types = Array.from(dt.types ?? [])
   return (
     types.includes('Files')
-    || types.includes(IMAP_DRAG_MIME)
+    || types.includes(DuckMap_DRAG_MIME)
     || types.includes(DSH_FILE_DRAG_MIME)
     || types.includes('DownloadURL')
   )
@@ -262,10 +262,10 @@ export async function handleGisDropTransfer(
   webgisModeStore.setMode(sessionId, 'gis')
 
   // 1) 对话内增强文件引用载荷（含精确工作区/本地路径）
-  const imapRaw = dt.getData(IMAP_DRAG_MIME)
-  if (imapRaw) {
+  const DuckMapRaw = dt.getData(DuckMap_DRAG_MIME)
+  if (DuckMapRaw) {
     try {
-      const parsed = JSON.parse(imapRaw) as ConversationFileRef
+      const parsed = JSON.parse(DuckMapRaw) as ConversationFileRef
       if (parsed && (parsed.path || parsed.url || parsed.name)) {
         await openConversationFileInGis(parsed, sessionId)
         return true
@@ -516,14 +516,14 @@ export function installConversationFileEntry(ctx: Context): void {
       const hit = findGisFileElementInConversation(e.target)
       if (!hit || !e.dataTransfer) return
       e.dataTransfer.effectAllowed = 'copyMove'
-      e.dataTransfer.setData(IMAP_DRAG_MIME, JSON.stringify(hit.ref))
+      e.dataTransfer.setData(DuckMap_DRAG_MIME, JSON.stringify(hit.ref))
       if (!e.dataTransfer.getData('text/plain')) {
         e.dataTransfer.setData('text/plain', hit.ref.path ?? hit.ref.url ?? hit.ref.name)
       }
     }
 
     const injectMenuEntryIfNeeded = (menuEl: HTMLElement, ref: ConversationFileRef): void => {
-      if (menuEl.querySelector('[data-imap-open-gis="true"]')) return
+      if (menuEl.querySelector('[data-duckmap-open-gis="true"]')) return
       const items = Array.from(menuEl.querySelectorAll<HTMLElement>('[role="menuitem"], button'))
       if (items.length === 0) return
       // 若层 1 已成功注入同名菜单项，则无需重复插入
@@ -533,7 +533,7 @@ export function installConversationFileEntry(ctx: Context): void {
       // 优先插在「在浮窗中打开 / Open in floating panel」或「在侧边栏打开」之后，视觉与原生菜单完全融为一体
       const anchorItem = items.find((it) => /浮窗|侧边栏|floating|sidebar/i.test(it.textContent ?? '')) ?? items[0]!
       const clone = anchorItem.cloneNode(true) as HTMLElement
-      clone.setAttribute('data-imap-open-gis', 'true')
+      clone.setAttribute('data-duckmap-open-gis', 'true')
       // 保留首个 SVG 图标槽位并替换为简洁地图图标，更新文字节点
       const svg = clone.querySelector('svg')
       if (svg) {
