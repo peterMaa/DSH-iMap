@@ -8,6 +8,12 @@ import { json, jsonError, readBody } from './http-utils.js'
 import { configKey, DEFAULT_CLUSTER, type PostgisClusterConfig, type PostgisConfig } from './postgis.js'
 import { AMAP_KEY_REF, amapView, type AmapConfig } from './amap-config.js'
 import { TIANDITU_KEY_REF, tiandituView, type TiandituConfig } from './tianditu-config.js'
+import {
+  CESIUM_ION_TOKEN_REF,
+  GOOGLE_3DTILES_KEY_REF,
+  tile3dView,
+  type Tile3DConfig,
+} from './tile3d-config.js'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { RouteApi, RouteHandler } from './route-shared.js'
 
@@ -129,6 +135,67 @@ export const handleTiandituConfigPost: RouteHandler = (req, res, _url, _pathname
         api.ctx.logger.warn('[webgis] 天地图配置持久化失败: %s', err instanceof Error ? err.message : String(err))
       })
       json(res, { ok: true, ...tiandituView(next) })
+    } catch (err) {
+      jsonError(res, 400, err instanceof Error ? err.message : '请求体无效')
+    }
+  })()
+}
+
+export const handleTile3DConfigGet: RouteHandler = (_req, res, _url, _pathname, _sessionId, _state, api) => {
+  json(res, tile3dView(api.effectiveTile3D()))
+}
+
+export const handleTile3DConfigPost: RouteHandler = (req, res, _url, _pathname, _sessionId, _state, api) => {
+  return void (async () => {
+    try {
+      const raw = await readBody(req, 16 * 1024)
+      const data = JSON.parse(raw) as Record<string, unknown>
+      const current = api.effectiveTile3D()
+      const currentView = tile3dView(current)
+
+      let cesiumIonToken = current.cesiumIonToken
+      if (data.clearCesium === true) {
+        await api.ctx.credentials.set(credentialRef(CESIUM_ION_TOKEN_REF), '').catch(() => {})
+        cesiumIonToken = ''
+      } else if (typeof data.cesiumIonToken === 'string') {
+        const inp = data.cesiumIonToken.trim()
+        if (inp.length > 2048) return jsonError(res, 400, 'Cesium Ion Token 过长')
+        if (inp && !inp.includes('****') && inp !== currentView.cesiumIonTokenMask) {
+          await api.ctx.credentials.set(credentialRef(CESIUM_ION_TOKEN_REF), inp).catch((err: unknown) => {
+            api.ctx.logger.warn('[webgis] Cesium Ion Token 写入凭据存储失败: %s', err instanceof Error ? err.message : String(err))
+          })
+          cesiumIonToken = inp
+        }
+      }
+
+      let googleMapsApiKey = current.googleMapsApiKey
+      if (data.clearGoogle === true) {
+        await api.ctx.credentials.set(credentialRef(GOOGLE_3DTILES_KEY_REF), '').catch(() => {})
+        googleMapsApiKey = ''
+      } else if (typeof data.googleMapsApiKey === 'string') {
+        const inp = data.googleMapsApiKey.trim()
+        if (inp.length > 512) return jsonError(res, 400, 'Google API Key 过长')
+        if (inp && !inp.includes('****') && inp !== currentView.googleMapsApiKeyMask) {
+          await api.ctx.credentials.set(credentialRef(GOOGLE_3DTILES_KEY_REF), inp).catch((err: unknown) => {
+            api.ctx.logger.warn('[webgis] Google 3D Tiles API Key 写入凭据存储失败: %s', err instanceof Error ? err.message : String(err))
+          })
+          googleMapsApiKey = inp
+        }
+      }
+
+      const next: Tile3DConfig = { cesiumIonToken, googleMapsApiKey }
+      api.tile3dCfg.set(next)
+      await writeFile(
+        api.tile3dFile,
+        JSON.stringify({
+          cesiumIonTokenRef: CESIUM_ION_TOKEN_REF,
+          googleMapsApiKeyRef: GOOGLE_3DTILES_KEY_REF,
+        }),
+        'utf8',
+      ).catch((err: unknown) => {
+        api.ctx.logger.warn('[webgis] 3D Tiles 配置持久化失败: %s', err instanceof Error ? err.message : String(err))
+      })
+      json(res, { ok: true, ...tile3dView(next) })
     } catch (err) {
       jsonError(res, 400, err instanceof Error ? err.message : '请求体无效')
     }

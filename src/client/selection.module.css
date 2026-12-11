@@ -1,0 +1,1258 @@
+/* ============ 地图工具栏 / 属性选择弹窗 / 底部属性表 / 导出要素弹窗 ============ */
+/* macOS Sonoma / Sequoia Vibrancy 玻璃设计语言（浅色 & 深色双主题，与 webgis.module.css 1px 对齐） */
+/* 独立 CSS Module（tsdown makeCssInlinePlugin 自动以 dsh-duckmap/selection.module.css 注入） */
+
+:global(:root) {
+  --dm-sel-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --dm-sel-surface: rgba(28, 32, 42, 0.84);
+  --dm-sel-surface-solid: rgba(28, 32, 42, 0.94);
+  --dm-sel-surface-bottom: rgba(24, 28, 38, 0.92);
+  --dm-sel-surface-sub: rgba(255, 255, 255, 0.045);
+  --dm-sel-surface-bar: rgba(255, 255, 255, 0.03);
+  --dm-sel-surface-tabbar: rgba(15, 18, 26, 0.52);
+  --dm-sel-surface-footer: rgba(18, 22, 30, 0.72);
+  --dm-sel-surface-pager: rgba(18, 22, 30, 0.78);
+  --dm-sel-input-bg: rgba(15, 18, 26, 0.65);
+  --dm-sel-textarea-bg: rgba(13, 16, 24, 0.72);
+  --dm-sel-th-bg: rgba(34, 39, 52, 0.96);
+  --dm-sel-chip-bg: rgba(255, 255, 255, 0.07);
+  --dm-sel-dropdown-bg: rgba(30, 35, 46, 0.97);
+  --dm-sel-btn-sec-bg: rgba(255, 255, 255, 0.07);
+  --dm-sel-btn-sec-hover: rgba(255, 255, 255, 0.13);
+  --dm-sel-hover-bg: rgba(255, 255, 255, 0.09);
+  --dm-sel-border: rgba(255, 255, 255, 0.10);
+  --dm-sel-border-strong: rgba(255, 255, 255, 0.14);
+  --dm-sel-border-input: rgba(255, 255, 255, 0.13);
+  --dm-sel-border-subtle: rgba(255, 255, 255, 0.07);
+  --dm-sel-highlight-top: inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+  --dm-sel-text: #eef2f7;
+  --dm-sel-text-strong: #f8fafc;
+  --dm-sel-text-secondary: #cbd5e1;
+  --dm-sel-text-muted: #94a3b8;
+  --dm-sel-accent: #0a84ff;
+  --dm-sel-accent-hover: #0070e0;
+  --dm-sel-focus-ring: 0 0 0 3px rgba(10, 132, 255, 0.26);
+  --dm-sel-active-bg: rgba(10, 132, 255, 0.22);
+  --dm-sel-active-bg-hover: rgba(10, 132, 255, 0.30);
+  --dm-sel-active-border: rgba(10, 132, 255, 0.44);
+  --dm-sel-active-text: #60a5fa;
+  --dm-sel-accent-text: #60a5fa;
+  --dm-sel-accent-soft-bg: rgba(10, 132, 255, 0.20);
+  --dm-sel-accent-head-bg: rgba(255, 255, 255, 0.03);
+  --dm-sel-accent-note-bg: rgba(10, 132, 255, 0.12);
+  --dm-sel-accent-note-border: rgba(10, 132, 255, 0.24);
+  --dm-sel-accent-note-text: #bfdbfe;
+  --dm-sel-row-sel-bg: rgba(10, 132, 255, 0.20);
+  --dm-sel-row-sel-hover: rgba(10, 132, 255, 0.28);
+  --dm-sel-row-sel-text: #dbeafe;
+  --dm-sel-row-hover: rgba(255, 255, 255, 0.05);
+  --dm-sel-measure-bg: rgba(245, 158, 11, 0.22);
+  --dm-sel-measure-border: rgba(245, 158, 11, 0.48);
+  --dm-sel-measure-text: #fbbf24;
+  --dm-sel-danger-bg: rgba(255, 69, 58, 0.16);
+  --dm-sel-danger-border: rgba(255, 69, 58, 0.36);
+  --dm-sel-danger-text: #fca5a5;
+  --dm-sel-err-bg: rgba(255, 69, 58, 0.16);
+  --dm-sel-err-border: rgba(255, 69, 58, 0.34);
+  --dm-sel-err-text: #fecaca;
+  --dm-sel-ok-bg: rgba(48, 209, 88, 0.15);
+  --dm-sel-ok-border: rgba(48, 209, 88, 0.34);
+  --dm-sel-ok-text: #bbf7d0;
+  --dm-sel-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), 0 12px 32px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+  --dm-sel-shadow-modal: 0 2px 6px rgba(0, 0, 0, 0.32), 0 24px 60px rgba(0, 0, 0, 0.56), inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+  --dm-sel-shadow-bottom: 0 -1px 3px rgba(0, 0, 0, 0.24), 0 -10px 30px rgba(0, 0, 0, 0.40);
+  --dm-sel-backdrop: rgba(8, 11, 18, 0.48);
+  --dm-sel-pill-bg: rgba(28, 32, 42, 0.86);
+  --dm-sel-pill-border: rgba(255, 255, 255, 0.12);
+  --dm-sel-pill-text: #f1f5f9;
+  --dm-sel-export-checked-bg: rgba(10, 132, 255, 0.14);
+}
+
+:global(html[data-duckmap-theme="light"]) {
+  --dm-sel-surface: rgba(255, 255, 255, 0.86);
+  --dm-sel-surface-solid: rgba(255, 255, 255, 0.94);
+  --dm-sel-surface-bottom: rgba(255, 255, 255, 0.92);
+  --dm-sel-surface-sub: rgba(15, 23, 42, 0.032);
+  --dm-sel-surface-bar: rgba(248, 250, 252, 0.82);
+  --dm-sel-surface-tabbar: rgba(241, 245, 249, 0.85);
+  --dm-sel-surface-footer: rgba(248, 250, 252, 0.88);
+  --dm-sel-surface-pager: rgba(248, 250, 252, 0.9);
+  --dm-sel-input-bg: rgba(255, 255, 255, 0.92);
+  --dm-sel-textarea-bg: rgba(255, 255, 255, 0.95);
+  --dm-sel-th-bg: rgba(244, 246, 249, 0.96);
+  --dm-sel-chip-bg: rgba(15, 23, 42, 0.045);
+  --dm-sel-dropdown-bg: rgba(255, 255, 255, 0.97);
+  --dm-sel-btn-sec-bg: rgba(15, 23, 42, 0.045);
+  --dm-sel-btn-sec-hover: rgba(15, 23, 42, 0.085);
+  --dm-sel-hover-bg: rgba(15, 23, 42, 0.06);
+  --dm-sel-border: rgba(15, 23, 42, 0.08);
+  --dm-sel-border-strong: rgba(15, 23, 42, 0.12);
+  --dm-sel-border-input: rgba(15, 23, 42, 0.13);
+  --dm-sel-border-subtle: rgba(15, 23, 42, 0.06);
+  --dm-sel-highlight-top: inset 0 0.5px 0 rgba(255, 255, 255, 0.9);
+  --dm-sel-text: #1e293b;
+  --dm-sel-text-strong: #0f172a;
+  --dm-sel-text-secondary: #334155;
+  --dm-sel-text-muted: #64748b;
+  --dm-sel-accent: #007aff;
+  --dm-sel-accent-hover: #0063d1;
+  --dm-sel-focus-ring: 0 0 0 3px rgba(0, 122, 255, 0.18);
+  --dm-sel-active-bg: rgba(0, 122, 255, 0.11);
+  --dm-sel-active-bg-hover: rgba(0, 122, 255, 0.17);
+  --dm-sel-active-border: rgba(0, 122, 255, 0.28);
+  --dm-sel-active-text: #007aff;
+  --dm-sel-accent-text: #007aff;
+  --dm-sel-accent-soft-bg: rgba(0, 122, 255, 0.10);
+  --dm-sel-accent-head-bg: rgba(15, 23, 42, 0.02);
+  --dm-sel-accent-note-bg: rgba(0, 122, 255, 0.07);
+  --dm-sel-accent-note-border: rgba(0, 122, 255, 0.16);
+  --dm-sel-accent-note-text: #0051b3;
+  --dm-sel-row-sel-bg: rgba(0, 122, 255, 0.10);
+  --dm-sel-row-sel-hover: rgba(0, 122, 255, 0.15);
+  --dm-sel-row-sel-text: #0051b3;
+  --dm-sel-row-hover: rgba(15, 23, 42, 0.035);
+  --dm-sel-measure-bg: rgba(245, 158, 11, 0.13);
+  --dm-sel-measure-border: rgba(217, 119, 6, 0.34);
+  --dm-sel-measure-text: #b45309;
+  --dm-sel-danger-bg: rgba(255, 59, 48, 0.10);
+  --dm-sel-danger-border: rgba(255, 59, 48, 0.24);
+  --dm-sel-danger-text: #d92d20;
+  --dm-sel-err-bg: rgba(255, 59, 48, 0.08);
+  --dm-sel-err-border: rgba(255, 59, 48, 0.22);
+  --dm-sel-err-text: #b42318;
+  --dm-sel-ok-bg: rgba(52, 199, 89, 0.10);
+  --dm-sel-ok-border: rgba(52, 199, 89, 0.26);
+  --dm-sel-ok-text: #15803d;
+  --dm-sel-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 24px rgba(15, 23, 42, 0.09), inset 0 0.5px 0 rgba(255, 255, 255, 0.9);
+  --dm-sel-shadow-modal: 0 2px 6px rgba(15, 23, 42, 0.06), 0 20px 50px rgba(15, 23, 42, 0.16), inset 0 0.5px 0 rgba(255, 255, 255, 0.95);
+  --dm-sel-shadow-bottom: 0 -1px 2px rgba(15, 23, 42, 0.04), 0 -8px 24px rgba(15, 23, 42, 0.08);
+  --dm-sel-backdrop: rgba(15, 23, 42, 0.24);
+  --dm-sel-pill-bg: rgba(24, 28, 38, 0.84);
+  --dm-sel-pill-border: rgba(255, 255, 255, 0.14);
+  --dm-sel-pill-text: #f8fafc;
+  --dm-sel-export-checked-bg: rgba(0, 122, 255, 0.06);
+}
+
+/* ---- 1. 左侧常驻地图工具栏（严格 36px 宽 / 10px 圆角，与上方 NavigationControl 1:1 像素对齐） ---- */
+
+.ctrlWrap {
+  position: relative;
+  box-sizing: border-box;
+  width: 36px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--dm-sel-surface);
+  border: 1px solid var(--dm-sel-border);
+  box-shadow: var(--dm-sel-shadow);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  font-family: var(--dm-sel-font);
+  color: var(--dm-sel-text);
+  user-select: none;
+  pointer-events: auto;
+}
+
+.ctrlBtn {
+  position: relative;
+  box-sizing: border-box;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dm-sel-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ctrlBtn:hover:not(:disabled) {
+  background: var(--dm-sel-hover-bg);
+  color: var(--dm-sel-text-strong);
+}
+
+.ctrlBtn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.ctrlBtn:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+
+.ctrlBtnActive {
+  background: var(--dm-sel-active-bg);
+  border-color: var(--dm-sel-active-border);
+  color: var(--dm-sel-active-text);
+}
+
+.ctrlBtnActive:hover:not(:disabled) {
+  background: var(--dm-sel-active-bg-hover);
+  color: var(--dm-sel-active-text);
+}
+
+.ctrlBtnMeasureActive {
+  background: var(--dm-sel-measure-bg);
+  border-color: var(--dm-sel-measure-border);
+  color: var(--dm-sel-measure-text);
+}
+
+.ctrlBtnMeasureActive:hover:not(:disabled) {
+  background: var(--dm-sel-measure-bg);
+  color: var(--dm-sel-measure-text);
+}
+
+.ctrlBtnDanger:hover:not(:disabled) {
+  background: var(--dm-sel-danger-bg);
+  border-color: var(--dm-sel-danger-border);
+  color: var(--dm-sel-danger-text);
+}
+
+/* 顶部折叠/展开主按钮底部极细 macOS 风格小箭头（平滑旋转） */
+.ctrlToggleChevron {
+  position: absolute;
+  right: 2px;
+  bottom: 1.5px;
+  width: 6px;
+  height: 6px;
+  color: var(--dm-sel-text-muted);
+  opacity: 0.75;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.ctrlToggleChevronOpen {
+  transform: rotate(180deg);
+}
+
+/* 收起态激活非平移工具（空间选择 / 测量）时的右上角状态提示点 */
+.ctrlStatusDot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--dm-sel-accent);
+  box-shadow: 0 0 0 1.5px var(--dm-sel-surface-solid);
+  pointer-events: none;
+}
+
+.ctrlStatusDotMeasure {
+  background: #f59e0b;
+}
+
+/* 平滑下拉展开/收起容器（展开动画完成后切换为 overflow:visible，防止右侧子菜单被裁切） */
+.ctrlDrawer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  max-height: 0;
+  opacity: 0;
+  transform: translateY(-6px);
+  overflow: hidden;
+  pointer-events: none;
+  margin-top: 0;
+  transition:
+    max-height 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.18s ease,
+    transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+    margin-top 0.2s ease;
+}
+
+.ctrlDrawerOpen {
+  max-height: 300px;
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+  margin-top: 3px;
+}
+
+.ctrlDrawerOverflowVisible {
+  overflow: visible;
+}
+
+.ctrlDivider {
+  width: 18px;
+  height: 1px;
+  margin: 2px 0;
+  background: var(--dm-sel-border);
+  flex: none;
+}
+
+/* 空间选择按钮右下角展开三角指示器 */
+.ctrlCornerArrow {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 0;
+  height: 0;
+  border-style: solid;
+  border-width: 0 0 4.5px 4.5px;
+  border-color: transparent transparent var(--dm-sel-text-muted) transparent;
+  opacity: 0.8;
+  pointer-events: none;
+}
+
+.ctrlBtnActive .ctrlCornerArrow {
+  border-color: transparent transparent var(--dm-sel-active-text) transparent;
+}
+
+/* 选中要素总数精致角标 */
+.ctrlBadge {
+  position: absolute;
+  top: -4px;
+  right: -5px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3.5px;
+  border-radius: 999px;
+  background: var(--dm-sel-accent);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 15px;
+  text-align: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+}
+
+/* 空间选择右侧弹出子菜单（macOS 菜单风格：点选 / 拉框 / 套索） */
+.spatialAnchor {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.spatialFlyout {
+  position: absolute;
+  left: calc(100% + 9px);
+  top: -4px;
+  z-index: 40;
+  min-width: 162px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--dm-sel-surface-solid);
+  border: 1px solid var(--dm-sel-border);
+  box-shadow: var(--dm-sel-shadow);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.spatialFlyoutItem {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dm-sel-text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease, transform 0.1s ease;
+}
+
+.spatialFlyoutItem:hover {
+  background: var(--dm-sel-hover-bg);
+  color: var(--dm-sel-text-strong);
+}
+
+.spatialFlyoutItem:active {
+  transform: scale(0.98);
+}
+
+.spatialFlyoutItemActive {
+  background: var(--dm-sel-active-bg);
+  border-color: var(--dm-sel-active-border);
+  color: var(--dm-sel-active-text);
+  font-weight: 600;
+}
+
+/* ---- 2. SVG 拉框 / 套索实时绘制覆层 + 底部手势提示胶囊 ---- */
+
+.dragSvgOverlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 19;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.dragShape {
+  fill: rgba(0, 122, 255, 0.14);
+  stroke: #007aff;
+  stroke-width: 1.6;
+  stroke-dasharray: 5 3;
+  vector-effect: non-scaling-stroke;
+}
+
+@keyframes dmTipExpand {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) scale(1);
+  }
+}
+
+/* 隐藏测量节点：精确测算当前语言/模式提示条的真实像素宽，供窄屏动态收起与拉宽自动恢复 */
+.gestureHintMeasure {
+  position: absolute;
+  top: -9999px;
+  left: -9999px;
+  visibility: hidden;
+  pointer-events: none;
+  padding: 6px 14px;
+  border: 1px solid transparent;
+  font-family: var(--dm-sel-font);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+/* 地图底部手势提示胶囊（默认留足底图切换器与经纬度条安全距） */
+.gestureHintPill {
+  position: absolute;
+  left: 50%;
+  bottom: 52px;
+  transform: translateX(-50%);
+  z-index: 26;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--dm-sel-pill-bg);
+  border: 1px solid var(--dm-sel-pill-border);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+  backdrop-filter: saturate(180%) blur(16px);
+  -webkit-backdrop-filter: saturate(180%) blur(16px);
+  color: var(--dm-sel-pill-text);
+  font-family: var(--dm-sel-font);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: dmTipExpand 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: bottom 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.gestureHintPillRaised {
+  bottom: 278px;
+}
+
+/* 窄地图下提示条自动收起为 28×28 精致 ⓘ 毛玻璃图标胶囊，不溢出地图边界 */
+.gestureHintCollapsedWrap {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 52px;
+  z-index: 26;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+  transition: bottom 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.gestureHintCollapsedWrapRaised {
+  bottom: 278px;
+}
+
+.gestureHintIconBtn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  background: var(--dm-sel-pill-bg);
+  border: 1px solid var(--dm-sel-pill-border);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  backdrop-filter: saturate(180%) blur(16px);
+  -webkit-backdrop-filter: saturate(180%) blur(16px);
+  color: var(--dm-sel-pill-text);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.14s ease;
+}
+
+.gestureHintIconBtn:hover {
+  border-color: var(--dm-sel-active-border);
+}
+
+.gestureHintIconBtn:active {
+  transform: scale(0.93);
+}
+
+.gestureHintPopover {
+  margin-bottom: 6px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  max-width: 100%;
+  box-sizing: border-box;
+  background: var(--dm-sel-pill-bg);
+  border: 1px solid var(--dm-sel-pill-border);
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.34);
+  backdrop-filter: saturate(180%) blur(16px);
+  -webkit-backdrop-filter: saturate(180%) blur(16px);
+  color: var(--dm-sel-pill-text);
+  font-family: var(--dm-sel-font);
+  font-size: 11.5px;
+  line-height: 1.45;
+  text-align: center;
+  white-space: normal;
+  word-break: break-word;
+  pointer-events: auto;
+}
+
+/* ---- 3. 通用浮窗 / 模态框骨架（macOS 14px 圆角 Vibrancy 弹窗） ---- */
+
+.modalBackdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 75;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--dm-sel-backdrop);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.modalCard {
+  width: min(92%, 530px);
+  max-height: 86%;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  background: var(--dm-sel-surface-solid);
+  border: 1px solid var(--dm-sel-border);
+  box-shadow: var(--dm-sel-shadow-modal);
+  backdrop-filter: saturate(180%) blur(24px);
+  -webkit-backdrop-filter: saturate(180%) blur(24px);
+  color: var(--dm-sel-text);
+  font-family: var(--dm-sel-font);
+  font-size: 13px;
+  overflow: hidden;
+}
+
+.modalHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  background: var(--dm-sel-accent-head-bg);
+  border-bottom: 1px solid var(--dm-sel-border);
+}
+
+.modalTitle {
+  flex: 1;
+  text-align: center;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--dm-sel-text-strong);
+  padding-left: 20px;
+}
+
+.modalClose {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  background: transparent;
+  border: 0;
+  color: var(--dm-sel-text-muted);
+  font-size: 17px;
+  line-height: 1;
+  padding: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.modalClose:hover {
+  background: var(--dm-sel-hover-bg);
+  color: var(--dm-sel-text-strong);
+}
+
+.modalBody {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.modalFooter {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--dm-sel-border);
+  background: var(--dm-sel-surface-footer);
+}
+
+.btnSecondary,
+.btnPrimary {
+  appearance: none;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 6px 15px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    opacity 0.14s ease,
+    transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.btnSecondary:active:not(:disabled),
+.btnPrimary:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.btnSecondary {
+  background: var(--dm-sel-btn-sec-bg);
+  border: 1px solid var(--dm-sel-border-strong);
+  color: var(--dm-sel-text);
+}
+
+.btnSecondary:hover:not(:disabled) {
+  background: var(--dm-sel-btn-sec-hover);
+  color: var(--dm-sel-text-strong);
+}
+
+.btnPrimary {
+  background: var(--dm-sel-accent);
+  border: 1px solid transparent;
+  color: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 122, 255, 0.25);
+}
+
+.btnPrimary:hover:not(:disabled) {
+  background: var(--dm-sel-accent-hover);
+}
+
+.btnSecondary:disabled,
+.btnPrimary:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+/* ---- 4. 按属性选择弹窗（macOS 风格 SQL WHERE 构建器） ---- */
+
+.formRow {
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  align-items: center;
+  gap: 10px;
+}
+
+.formLabel {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--dm-sel-text-secondary);
+  white-space: nowrap;
+}
+
+.selectInput,
+.textInput {
+  width: 100%;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dm-sel-border-input);
+  background: var(--dm-sel-input-bg);
+  color: var(--dm-sel-text-strong);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.selectInput:focus,
+.textInput:focus,
+.whereTextarea:focus {
+  border-color: var(--dm-sel-accent);
+  box-shadow: var(--dm-sel-focus-ring);
+}
+
+.whereBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.whereTextarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 76px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dm-sel-border-input);
+  background: var(--dm-sel-textarea-bg);
+  color: var(--dm-sel-text-strong);
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.pillGroup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.pillGroupLabel {
+  font-size: 11.5px;
+  color: var(--dm-sel-text-muted);
+  margin-right: 2px;
+}
+
+.chipBtn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 8.5px;
+  border-radius: 7px;
+  border: 1px solid var(--dm-sel-border);
+  background: var(--dm-sel-chip-bg);
+  color: var(--dm-sel-text);
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    border-color 0.12s ease,
+    background-color 0.12s ease,
+    color 0.12s ease,
+    transform 0.1s ease;
+}
+
+.chipBtn:hover:not(:disabled) {
+  border-color: var(--dm-sel-border-strong);
+  background: var(--dm-sel-btn-sec-hover);
+  color: var(--dm-sel-text-strong);
+}
+
+.chipBtn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.chipBtnActive {
+  border-color: var(--dm-sel-active-border);
+  background: var(--dm-sel-active-bg);
+  color: var(--dm-sel-active-text);
+}
+
+.chipBtn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.chipDropdownWrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.chipDropdown {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 5px);
+  z-index: 30;
+  min-width: 174px;
+  max-width: 260px;
+  max-height: 184px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--dm-sel-dropdown-bg);
+  border: 1px solid var(--dm-sel-border);
+  box-shadow: var(--dm-sel-shadow);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.chipDropdownItem {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dm-sel-text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chipDropdownItem:hover {
+  background: var(--dm-sel-active-bg);
+  color: var(--dm-sel-active-text);
+}
+
+.chipDropdownEmpty {
+  padding: 6px 8px;
+  font-size: 11.5px;
+  color: var(--dm-sel-text-muted);
+}
+
+.statusError {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--dm-sel-err-bg);
+  border: 1px solid var(--dm-sel-err-border);
+  color: var(--dm-sel-err-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.statusOk {
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--dm-sel-ok-bg);
+  border: 1px solid var(--dm-sel-ok-border);
+  color: var(--dm-sel-ok-text);
+  font-size: 12px;
+}
+
+.footerNote {
+  flex: 1;
+  font-size: 11.5px;
+  color: var(--dm-sel-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- 5. 底部属性查询浮窗（macOS Finder / Numbers 精致质感） ---- */
+
+.bottomDrawer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 236px;
+  max-height: 44%;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  background: var(--dm-sel-surface-bottom);
+  border-top: 1px solid var(--dm-sel-border);
+  box-shadow: var(--dm-sel-shadow-bottom);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  color: var(--dm-sel-text);
+  font-family: var(--dm-sel-font);
+  font-size: 12px;
+}
+
+.bottomTabBar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 12px 0;
+  background: var(--dm-sel-surface-tabbar);
+  border-bottom: 1px solid var(--dm-sel-border);
+  overflow-x: auto;
+  flex: none;
+}
+
+.bottomTab {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-bottom: 2px solid transparent;
+  border-radius: 7px 7px 0 0;
+  background: transparent;
+  color: var(--dm-sel-text-muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.bottomTab:hover {
+  color: var(--dm-sel-text);
+  background: var(--dm-sel-hover-bg);
+}
+
+.bottomTabActive {
+  color: var(--dm-sel-active-text);
+  font-weight: 600;
+  background: var(--dm-sel-active-bg);
+  border-bottom-color: var(--dm-sel-accent);
+}
+
+.bottomTabCount {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--dm-sel-accent-soft-bg);
+  color: var(--dm-sel-accent-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.bottomBar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--dm-sel-border);
+  background: var(--dm-sel-surface-bar);
+  flex: none;
+}
+
+.bottomLayerSummary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 4px;
+  min-width: 0;
+}
+
+.bottomLayerName {
+  font-weight: 600;
+  color: var(--dm-sel-text-strong);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bottomCountText {
+  color: var(--dm-sel-text-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bottomToolBtn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dm-sel-text-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.1s ease;
+}
+
+.bottomToolBtn:hover:not(:disabled) {
+  background: var(--dm-sel-hover-bg);
+  border-color: var(--dm-sel-border);
+  color: var(--dm-sel-text-strong);
+}
+
+.bottomToolBtn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.bottomToolBtn:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+
+.bottomToolIconBtn {
+  padding: 0 6px;
+}
+
+.bottomOnlySelected {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--dm-sel-text);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.bottomSearchInput {
+  width: 172px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--dm-sel-border-input);
+  background: var(--dm-sel-input-bg);
+  color: var(--dm-sel-text-strong);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.bottomSearchInput:focus {
+  border-color: var(--dm-sel-accent);
+  box-shadow: var(--dm-sel-focus-ring);
+}
+
+.bottomBarSpacer {
+  flex: 1 1 auto;
+}
+
+.bottomTableWrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.bottomTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.bottomTable th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 6px 12px;
+  text-align: left;
+  font-weight: 600;
+  font-size: 11.5px;
+  color: var(--dm-sel-text-secondary);
+  background: var(--dm-sel-th-bg);
+  border-bottom: 1px solid var(--dm-sel-border);
+  white-space: nowrap;
+}
+
+.bottomTable td {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--dm-sel-border-subtle);
+  color: var(--dm-sel-text);
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bottomRow {
+  cursor: pointer;
+  transition: background-color 0.1s ease;
+}
+
+.bottomRow:hover {
+  background: var(--dm-sel-row-hover);
+}
+
+.bottomRowSelected {
+  background: var(--dm-sel-row-sel-bg);
+}
+
+.bottomRowSelected td {
+  color: var(--dm-sel-row-sel-text);
+}
+
+.bottomRowSelected:hover {
+  background: var(--dm-sel-row-sel-hover);
+}
+
+.bottomRowIdCell {
+  color: var(--dm-sel-text-muted);
+  font-variant-numeric: tabular-nums;
+  width: 72px;
+}
+
+.bottomEmpty {
+  padding: 24px 16px;
+  text-align: center;
+  color: var(--dm-sel-text-muted);
+  font-size: 12px;
+}
+
+.bottomPager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 12px;
+  border-top: 1px solid var(--dm-sel-border);
+  background: var(--dm-sel-surface-pager);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dm-sel-text-muted);
+  flex: none;
+}
+
+.bottomPagerActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ---- 6. 导出要素弹窗（多图层列表 + 单一主按钮「导出 GeoJSON 并上图」） ---- */
+
+.exportSummaryBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  background: var(--dm-sel-surface-sub);
+  border: 1px solid var(--dm-sel-border);
+  font-size: 12px;
+}
+
+.exportCheckAll {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--dm-sel-text);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.exportSummaryCount {
+  color: var(--dm-sel-accent-text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.exportItemList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.exportItemRow {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--dm-sel-surface-sub);
+  border: 1px solid var(--dm-sel-border);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.exportItemRowChecked {
+  border-color: var(--dm-sel-active-border);
+  background: var(--dm-sel-export-checked-bg);
+}
+
+.exportItemTop {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.exportSwatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  border: 1px solid var(--dm-sel-border-strong);
+  flex: none;
+}
+
+.exportItemName {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--dm-sel-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.exportItemCount {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--dm-sel-accent-soft-bg);
+  color: var(--dm-sel-accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.exportFileRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 22px;
+}
+
+.exportFileLabel {
+  font-size: 11.5px;
+  color: var(--dm-sel-text-muted);
+  white-space: nowrap;
+}
+
+.exportFormatNote {
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--dm-sel-accent-note-bg);
+  border: 1px solid var(--dm-sel-accent-note-border);
+  color: var(--dm-sel-accent-note-text);
+  font-size: 12px;
+  line-height: 1.5;
+}

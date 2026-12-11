@@ -1,0 +1,282 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  MAP_STYLE_PRESETS,
+  DEFAULT_STYLE_PRESET_ID,
+  CONTINUOUS_COLOR_RAMPS,
+  sampleContinuousRamp,
+  formatGraduatedRange,
+  detectNumericFieldsFromProps,
+  defaultChartSymbol,
+  sanitizeChartSymbol,
+  getStylePreset,
+  defaultVisualStyle,
+  applyPresetToStyle,
+  sanitizeVisualStyle,
+  detectLabelFieldsFromProps,
+  pickDefaultLabelField,
+  labelSizePx,
+  labelSizeFromPx,
+  isDefaultVisualStyle,
+} from '../lib/map-style-presets.js'
+import {
+  palettePaint,
+  makeRenderLayer,
+  makeOutlineLayer,
+  makeLabelLayer,
+  ALL_RENDER_SUFFIXES,
+} from '../lib/client/map-render-spec.js'
+import {
+  featureAnchor,
+  formatChartLabel,
+  computeChartItems,
+} from '../lib/client/chart-symbols.js'
+import { buildThematic } from '../lib/thematic.js'
+
+test('MAP_STYLE_PRESETS 包含 8 套预设且默认首个为「简单线条」', () => {
+  assert.equal(MAP_STYLE_PRESETS.length, 8)
+  assert.equal(DEFAULT_STYLE_PRESET_ID, 'simple-line')
+  assert.equal(MAP_STYLE_PRESETS[0].id, 'simple-line')
+  assert.equal(MAP_STYLE_PRESETS[0].nameZh, '简单线条')
+  assert.equal(MAP_STYLE_PRESETS[0].fillMode, 'single')
+
+  const ids = new Set(MAP_STYLE_PRESETS.map((p) => p.id))
+  assert.equal(ids.size, 8)
+  for (const p of MAP_STYLE_PRESETS) {
+    assert.equal(p.swatches.length, 4, `${p.id} 应有 4 个预览圆点`)
+    assert.ok(p.nameZh.length > 0 && p.nameEn.length > 0)
+    assert.ok(p.fillOpacity >= 0 && p.fillOpacity <= 1)
+    assert.ok(p.strokeWidth >= 0 && p.strokeWidth <= 6)
+    for (const hex of [p.fillColor, p.strokeColor, p.labelColor, p.labelHaloColor, ...p.swatches]) {
+      assert.match(hex, /^#[0-9a-f]{6}$/i, `${p.id} 色值非法: ${hex}`)
+    }
+    if (p.fillMode === 'palette') {
+      assert.ok(Array.isArray(p.palette) && p.palette.length >= 4, `${p.id} palette 至少 4 色`)
+    }
+  }
+})
+
+test('defaultVisualStyle 与 applyPresetToStyle 保留用户开关/标注字段偏好', () => {
+  const def = defaultVisualStyle()
+  assert.equal(def.presetId, 'simple-line')
+  assert.equal(def.showBorder, true)
+  assert.equal(def.showLabels, false)
+  assert.equal(def.labelSize, 'sm')
+  assert.equal(isDefaultVisualStyle(def), true)
+
+  const neon = applyPresetToStyle('cyber-neon', {
+    showBorder: false,
+    showLabels: true,
+    labelSize: 'lg',
+    labelField: '区划名称',
+  })
+  assert.equal(neon.presetId, 'cyber-neon')
+  assert.equal(neon.showBorder, false)
+  assert.equal(neon.showLabels, true)
+  assert.equal(neon.labelSize, 'lg')
+  assert.equal(neon.labelField, '区划名称')
+  assert.ok(Array.isArray(neon.palette) && neon.palette.length >= 4)
+  assert.equal(isDefaultVisualStyle(neon), false)
+
+  const backSimple = applyPresetToStyle('simple-line', neon)
+  assert.equal(backSimple.palette, undefined)
+  assert.equal(backSimple.labelField, '区划名称')
+})
+
+test('sanitizeVisualStyle 边界钳制与非法输入兜底', () => {
+  assert.equal(sanitizeVisualStyle(null), null)
+  assert.equal(sanitizeVisualStyle([]), null)
+  const clean = sanitizeVisualStyle({
+    presetId: 'unknown-preset',
+    palette: ['#abc', 'bad-color', '#123456'],
+    showBorder: false,
+    showLabels: true,
+    labelSize: 'md',
+    labelField: '  name  ',
+    fillOpacity: 1.8,
+    strokeWidth: -2,
+    strokeColor: '#F0A',
+    fillColor: 'not-a-hex',
+    labelColor: '#112233',
+  })
+  assert.ok(clean)
+  assert.equal(clean.presetId, 'simple-line')
+  assert.deepEqual(clean.palette, ['#aabbcc', '#123456'])
+  assert.equal(clean.showBorder, false)
+  assert.equal(clean.showLabels, true)
+  assert.equal(clean.labelSize, 'md')
+  assert.equal(clean.labelField, 'name')
+  assert.equal(clean.fillOpacity, 1)
+  assert.equal(clean.strokeWidth, 0)
+  assert.equal(clean.strokeColor, '#ff00aa')
+  assert.equal(clean.fillColor, getStylePreset('simple-line').fillColor)
+  assert.equal(clean.labelColor, '#112233')
+})
+
+test('detectLabelFieldsFromProps 与 pickDefaultLabelField 优先识别中文/英文地名列', () => {
+  const res1 = detectLabelFieldsFromProps([
+    { __i: 0, __layer: 'x', adcode: 640100, area: 123.4, 名称: '银川市', remark: '首府' },
+    { __i: 1, __layer: 'x', adcode: 640200, area: 98.1, 名称: '石嘴山市', remark: '' },
+  ])
+  assert.equal(res1.defaultField, '名称')
+  assert.ok(!res1.fields.includes('__i'))
+  assert.ok(res1.fields.includes('名称'))
+  assert.ok(res1.fields.includes('adcode'))
+
+  assert.equal(pickDefaultLabelField(['id', 'code', 'Name', 'pop']), 'Name')
+  assert.equal(pickDefaultLabelField(['区划名称', '人口']), '区划名称')
+  assert.equal(pickDefaultLabelField(['col_a', 'col_b']), 'col_a')
+  assert.equal(pickDefaultLabelField([]), undefined)
+})
+
+test('labelSizePx / labelSizeFromPx 档位互转', () => {
+  assert.equal(labelSizePx('sm'), 11)
+  assert.equal(labelSizePx('md'), 13)
+  assert.equal(labelSizePx('lg'), 16)
+  assert.equal(labelSizeFromPx(10), 'sm')
+  assert.equal(labelSizeFromPx(13), 'md')
+  assert.equal(labelSizeFromPx(16), 'lg')
+})
+
+test('map-render-spec：palettePaint、makeRenderLayer、makeOutlineLayer 与 makeLabelLayer', () => {
+  assert.ok(ALL_RENDER_SUFFIXES.includes('label'))
+  assert.ok(ALL_RENDER_SUFFIXES.includes('outline'))
+
+  const expr = palettePaint(['#f472b6', '#38bdf8', '#fde047'])
+  assert.ok(Array.isArray(expr))
+  assert.equal(expr[0], 'match')
+  assert.equal(expr[2], 0)
+  assert.equal(expr[3], '#f472b6')
+  assert.equal(expr[4], 1)
+  assert.equal(expr[5], '#38bdf8')
+
+  const neon = applyPresetToStyle('cyber-neon', { showBorder: false, showLabels: true, labelSize: 'lg', labelField: '名称' })
+  const fillLayer = makeRenderLayer('gis-a-fill', 'gis-a', 'fill', { color: '#ec4899', visualStyle: neon })
+  assert.equal(fillLayer.paint['fill-opacity'], neon.fillOpacity)
+  assert.equal(fillLayer.paint['fill-outline-color'], 'rgba(0, 0, 0, 0)')
+  assert.ok(Array.isArray(fillLayer.paint['fill-color']))
+
+  const outlineLayer = makeOutlineLayer('gis-a-outline', 'gis-a', { color: '#ec4899', visualStyle: neon }, true)
+  assert.equal(outlineLayer.layout.visibility, 'none')
+  assert.equal(outlineLayer.paint['line-color'], neon.strokeColor)
+  assert.equal(outlineLayer.paint['line-width'], neon.strokeWidth)
+
+  const labelLayer = makeLabelLayer('gis-a-label', 'gis-a', { color: '#ec4899', visualStyle: neon }, '名称', true)
+  assert.equal(labelLayer.type, 'symbol')
+  assert.equal(labelLayer.layout.visibility, 'visible')
+  assert.equal(labelLayer.layout['text-size'], 16)
+  assert.equal(labelLayer.paint['text-color'], neon.labelColor)
+  assert.equal(labelLayer.paint['text-halo-color'], neon.labelHaloColor)
+  assert.ok(ALL_RENDER_SUFFIXES.includes('chart'))
+})
+
+test('CONTINUOUS_COLOR_RAMPS：8 套连续色带、任意级数平滑插值与反转色带', () => {
+  assert.equal(CONTINUOUS_COLOR_RAMPS.length, 8)
+  for (const r of CONTINUOUS_COLOR_RAMPS) {
+    assert.ok(r.stops.length >= 5, `${r.id} 至少 5 个色标停靠点`)
+    const fwd = sampleContinuousRamp(r.id, 5, false)
+    const rev = sampleContinuousRamp(r.id, 5, true)
+    assert.equal(fwd.length, 5)
+    assert.deepEqual(rev, [...fwd].reverse())
+    for (const c of fwd) assert.match(c, /^#[0-9a-f]{6}$/i)
+  }
+  assert.equal(formatGraduatedRange(2, 2.56), '2 – 2.56')
+  assert.equal(formatGraduatedRange(null, 10), '≤ 10')
+})
+
+test('buildThematic：支持 8 套连续色带、反转色带及 min/max 边界记录', () => {
+  const fc = {
+    type: 'FeatureCollection',
+    features: [2, 2.2, 2.56, 2.9, 3.33, 3.75].map((v, i) => ({
+      type: 'Feature',
+      properties: { 名称: `区${i}`, 亩产_吨: v },
+      geometry: { type: 'Point', coordinates: [117 + i * 0.1, 36] },
+    })),
+  }
+  const fwd = buildThematic(fc, { field: '亩产_吨', method: 'jenks', classes: 5, ramp: 'ylorrd', reversed: false })
+  const rev = buildThematic(fc, { field: '亩产_吨', method: 'jenks', classes: 5, ramp: 'ylorrd', reversed: true })
+  assert.equal(fwd.ok, true)
+  assert.equal(rev.ok, true)
+  assert.equal(fwd.spec.min, 2)
+  assert.equal(fwd.spec.max, 3.75)
+  assert.equal(rev.spec.reversed, true)
+  assert.deepEqual(rev.spec.colors, [...fwd.spec.colors].reverse())
+})
+
+test('detectNumericFieldsFromProps 与图表符号校验/锚点/缩放/标注计算', () => {
+  const numFields = detectNumericFieldsFromProps([
+    { __i: 0, 名称: '山东', 调研面积_万亩: 16, 调研产量_万吨: '60', 有效: true },
+    { __i: 1, 名称: '江苏', 调研面积_万亩: 30, 调研产量_万吨: 87, 有效: false },
+  ])
+  assert.deepEqual(numFields, ['调研面积_万亩', '调研产量_万吨'])
+
+  const defChart = defaultChartSymbol(numFields)
+  assert.equal(defChart.enabled, true)
+  assert.equal(defChart.type, 'bar')
+  assert.equal(defChart.fields.length, 2)
+  assert.equal(defChart.sizeMode, 'sum')
+  assert.equal(defChart.labelMode, 'value')
+
+  const sanitized = sanitizeChartSymbol({
+    enabled: true,
+    type: 'pie',
+    fields: [{ field: '调研面积_万亩', color: '#5b84d7' }, { field: '调研产量_万吨', color: '#d97724' }],
+    sizeMode: 'sum',
+    minSize: 2,
+    maxSize: 200,
+    fixedSize: 30,
+    labelMode: 'value_percent',
+    showBackground: true,
+    backgroundColor: '#fff',
+    outlineColor: '#333',
+    outlineWidth: 10,
+  })
+  assert.ok(sanitized)
+  assert.equal(sanitized.type, 'pie')
+  assert.equal(sanitized.minSize, 8)
+  assert.equal(sanitized.maxSize, 120)
+  assert.equal(sanitized.backgroundColor, '#ffffff')
+  assert.equal(sanitized.outlineColor, '#333333')
+  assert.equal(sanitized.outlineWidth, 4)
+
+  // 凹多边形锚点落在内部
+  const anchor = featureAnchor({
+    type: 'Polygon',
+    coordinates: [[[0, 0], [4, 0], [4, 4], [0, 4], [0, 0]]],
+  })
+  assert.deepEqual(anchor, [2, 2])
+
+  // 4 种标注格式
+  assert.equal(formatChartLabel(16, 76, 'none'), '')
+  assert.equal(formatChartLabel(16, 76, 'value'), '16')
+  assert.equal(formatChartLabel(16, 76, 'percent'), '21%')
+  assert.equal(formatChartLabel(16, 76, 'value_percent'), '16(21%)')
+
+  // 按总和缩放 vs 固定大小
+  const fc = {
+    type: 'FeatureCollection',
+    features: [
+      { type: 'Feature', properties: { a: 16, b: 60 }, geometry: { type: 'Point', coordinates: [117, 36] } },
+      { type: 'Feature', properties: { a: 30, b: 87 }, geometry: { type: 'Point', coordinates: [119, 32] } },
+    ],
+  }
+  const sumItems = computeChartItems(fc, {
+    ...defChart,
+    fields: [{ field: 'a', color: '#5b84d7' }, { field: 'b', color: '#d97724' }],
+    sizeMode: 'sum',
+    minSize: 18,
+    maxSize: 48,
+  })
+  assert.equal(sumItems.length, 2)
+  assert.equal(sumItems[0].size, 18)
+  assert.equal(sumItems[1].size, 48)
+
+  const fixedItems = computeChartItems(fc, {
+    ...defChart,
+    fields: [{ field: 'a', color: '#5b84d7' }, { field: 'b', color: '#d97724' }],
+    sizeMode: 'fixed',
+    fixedSize: 34,
+  })
+  assert.equal(fixedItems[0].size, 34)
+  assert.equal(fixedItems[1].size, 34)
+})

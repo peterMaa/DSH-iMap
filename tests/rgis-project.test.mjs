@@ -1,22 +1,34 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { strToU8, unzipSync, zipSync } from 'fflate'
 import {
   applyRgisProjectToState,
+  buildRgisBasemapMeta,
   buildSessionReferencePrompt,
   cameraToNavigate,
   isRgisFileName,
+  isRgisZipBuffer,
   parseRgisProject,
   resolveSafeExternalPath,
+  RGIS_SAFE_UNIT_RAMPS,
+  sanitizeBasemapUrl,
   sanitizeTileUrl,
+  saveRgisProjectToWorkspace,
   serializeRgisProject,
   shouldExportAsRgisPkg,
+  toRgisRamp,
 } from '../lib/rgis-project.js'
 import { makeResultLayer } from '../lib/geo-processing.js'
 import { emptyWebgisState } from '../lib/session-state.js'
+import {
+  isInternalDshDir,
+  readSessionTitleSafe,
+  resolveSessionWorkDir,
+  resolveSessionWorkDirDetailed,
+} from '../lib/host-workdir.js'
 
 test('isRgisFileName：识别 .rgis / .rgisx / .rgispkg', () => {
   assert.equal(isRgisFileName('demo.rgis'), true)
@@ -364,4 +376,601 @@ test('工程元数据：保存时间与会话来源往返，并生成「引用�
   assert.match(prompt.text, /浦东分析/)
   assert.match(prompt.text, /dsh-session:[A-Za-z0-9_-]+/)
   assert.match(prompt.text, /原会话参考背景和地图数据已加载/)
+})
+
+test('visualStyle 与 .rgis 双向联动：无损还原预设/色板 + 兼容标准 RustGIS transparency/labels', async () => {
+  const poly = makeResultLayer({
+    id: 'poly_style',
+    name: '行政区划',
+    source: 'import',
+    geojson: {
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          properties: { 名称: '银川市' },
+          geometry: {
+            type: 'Polygon',
+            coordinates: [[[106.1, 38.4], [106.4, 38.4], [106.4, 38.6], [106.1, 38.6], [106.1, 38.4]]],
+          },
+        },
+      ],
+    },
+  })
+  poly.visualStyle = {
+    presetId: 'cyber-neon',
+    palette: ['#f472b6', '#38bdf8', '#fde047', '#c084fc'],
+    showBorder: true,
+    showLabels: true,
+    labelSize: 'lg',
+    labelField: '名称',
+    fillOpacity: 0.26,
+    strokeWidth: 1.75,
+    strokeColor: '#ec4899',
+    fillColor: '#f472b6',
+    labelColor: '#f8fafc',
+    labelHaloColor: '#0f172a',
+  }
+
+  const exported = await serializeRgisProject({ layers: [poly], navigate: null }, { format: 'rgis' })
+  const doc = JSON.parse(exported.rgisJson)
+  const rl = doc.maps[0].layers[0]
+  assert.equal(rl.transparency, 74)
+  assert.equal(rl.labels.enabled, true)
+  assert.equal(rl.labels.field, '名称')
+  assert.equal(rl.labels.size, 16)
+  assert.equal(rl.labels.halo, true)
+  assert.equal(rl.labels.bold, false)
+  assert.equal(rl.labels.placement, 'Auto')
+  assert.equal(rl.labels.min_scale, null)
+  assert.equal(rl.labels.max_scale, null)
+  assert.equal(rl.renderer.Single.stroke_width, 1.75)
+
+  // 1) DuckMap 双向无损还原（含 presetId 与 palette）
+  const parsed = await parseRgisProject(exported.rgisJson)
+  assert.equal(parsed.layers[0].visualStyle?.presetId, 'cyber-neon')
+  assert.deepEqual(parsed.layers[0].visualStyle?.palette, ['#f472b6', '#38bdf8', '#fde047', '#c084fc'])
+  assert.equal(parsed.layers[0].visualStyle?.showLabels, true)
+  assert.equal(parsed.layers[0].visualStyle?.labelField, '名称')
+  assert.equal(parsed.layers[0].visualStyle?.labelSize, 'lg')
+
+  // 2) 剥离 dsh_style 模拟外部 RustGIS 桌面端保存的 .rgis：仍应从 transparency / labels / Single 还原样式
+  delete rl.dsh_style
+  const parsedPlain = await parseRgisProject(JSON.stringify(doc))
+  assert.equal(parsedPlain.layers[0].visualStyle?.presetId, 'custom')
+  assert.equal(parsedPlain.layers[0].visualStyle?.fillOpacity, 0.26)
+  assert.equal(parsedPlain.layers[0].visualStyle?.showLabels, true)
+  assert.equal(parsedPlain.layers[0].visualStyle?.labelField, '名称')
+  assert.equal(parsedPlain.layers[0].visualStyle?.labelSize, 'lg')
+  assert.equal(parsedPlain.layers[0].visualStyle?.strokeColor, '#ec4899')
+})
+
+test('chartSymbol（叠加图表符号）与 .rgis 双向无损往返', async () => {
+  const poly = makeResultLayer({
+    id: 'poly_chart',
+    name: '调研区域',
+    source: 'import',
+    geojson: {
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          properties: { 调研面积_万亩: 16, 调研产量_万吨: 60 },
+          geometry: {
+            type: 'Polygon',
+            coordinates: [[[116, 35], [118, 35], [118, 37], [116, 37], [116, 35]]],
+          },
+        },
+      ],
+    },
+  })
+  poly.chartSymbol = {
+    enabled: true,
+    type: 'bar',
+    fields: [
+      { field: '调研面积_万亩', color: '#5b84d7' },
+      { field: '调研产量_万吨', color: '#d97724' },
+    ],
+    sizeMode: 'sum',
+    minSize: 18,
+    maxSize: 48,
+    fixedSize: 32,
+    labelMode: 'value_percent',
+    showBackground: true,
+    backgroundColor: '#ffffff',
+    outlineColor: '#475569',
+    outlineWidth: 0.75,
+  }
+  const exported = await serializeRgisProject({ layers: [poly], navigate: null }, { format: 'rgis' })
+  const parsed = await parseRgisProject(exported.rgisJson)
+  assert.deepEqual(parsed.layers[0].chartSymbol, poly.chartSymbol)
+})
+
+test('toRgisRamp 与分级导出：所有色带均严格映射至 RustGIS 合法 ColorRamp 枚举，杜绝 unknown variant', async () => {
+  const allInputs = [
+    'ylorrd', 'gnbu', 'ylgn', 'purples', 'bluered', 'greys', 'turbo', 'viridis',
+    'blues', 'greens', 'oranges', 'reds', 'spectral', 'set2', 'custom', 'unknown-ramp', '',
+  ]
+  for (const r of allInputs) {
+    const out = toRgisRamp(r)
+    assert.ok(RGIS_SAFE_UNIT_RAMPS.has(out), `色带 ${r} 映射结果 ${out} 不在 RustGIS 合法枚举内`)
+  }
+  assert.equal(toRgisRamp('ylorrd'), 'Ember')
+  assert.equal(toRgisRamp('gnbu'), 'Lagoon')
+  assert.equal(toRgisRamp('ylgn'), 'Forest')
+  assert.equal(toRgisRamp('purples'), 'Dusk')
+  assert.equal(toRgisRamp('bluered'), 'Thermal')
+  assert.equal(toRgisRamp('greys'), 'Greys')
+  assert.equal(toRgisRamp('turbo'), 'Turbo')
+  assert.equal(toRgisRamp('viridis'), 'Viridis')
+
+  const poly = makeResultLayer({
+    id: 'grad_ramp_check',
+    name: '亩产分级',
+    source: 'import',
+    geojson: {
+      type: 'FeatureCollection',
+      features: [
+        { type: 'Feature', properties: { v: 1 }, geometry: { type: 'Polygon', coordinates: [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]] } },
+        { type: 'Feature', properties: { v: 5 }, geometry: { type: 'Polygon', coordinates: [[[1, 0], [2, 0], [2, 1], [1, 1], [1, 0]]] } },
+      ],
+    },
+  })
+  poly.thematic = {
+    field: 'v',
+    method: 'jenks',
+    breaks: [3],
+    colors: ['#fef0d9', '#b30000'],
+    missing: 0,
+    ramp: 'ylorrd',
+  }
+  const exported = await serializeRgisProject({ layers: [poly], navigate: null }, { format: 'rgis' })
+  const doc = JSON.parse(exported.rgisJson)
+  assert.equal(doc.maps[0].layers[0].renderer.Graduated.ramp, 'Ember')
+})
+
+test('format=zip 便携压缩包：在 work/temp 下组装 data/ 与 .rgis、打包后自动清理、支持免解压与异地解压导入', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'dsh-work-zip-'))
+  const unpackDir = mkdtempSync(join(tmpdir(), 'dsh-unpack-zip-'))
+  try {
+    const poly = makeResultLayer({
+      id: 'l_poly',
+      name: '省份统计',
+      source: 'import',
+      geojson: {
+        type: 'FeatureCollection',
+        features: [
+          {
+            type: 'Feature',
+            properties: { 名称: '山东省', 亩产: 3.5, 产量: 60 },
+            geometry: { type: 'Polygon', coordinates: [[[116, 35], [118, 35], [118, 37], [116, 37], [116, 35]]] },
+          },
+          {
+            type: 'Feature',
+            properties: { 名称: '江苏省', 亩产: 2.8, 产量: 87 },
+            geometry: { type: 'Polygon', coordinates: [[[118, 31], [120, 31], [120, 33], [118, 33], [118, 31]]] },
+          },
+        ],
+      },
+    })
+    poly.thematic = {
+      field: '亩产',
+      method: 'jenks',
+      breaks: [3.1],
+      colors: ['#fef0d9', '#b30000'],
+      missing: 0,
+      ramp: 'ylorrd',
+      min: 2.8,
+      max: 3.5,
+    }
+    poly.visualStyle = {
+      presetId: 'simple-line',
+      showBorder: true,
+      showLabels: true,
+      labelSize: 'md',
+      labelField: '名称',
+      fillOpacity: 0.72,
+      strokeWidth: 1.5,
+      strokeColor: '#3b82f6',
+      fillColor: '#60a5fa',
+      labelColor: '#1e293b',
+      labelHaloColor: '#ffffff',
+    }
+    poly.chartSymbol = {
+      enabled: true,
+      type: 'bar',
+      fields: [{ field: '产量', color: '#5b84d7' }],
+      sizeMode: 'sum',
+      minSize: 18,
+      maxSize: 48,
+      fixedSize: 32,
+      labelMode: 'value',
+      showBackground: true,
+      backgroundColor: '#ffffff',
+      outlineColor: '#475569',
+      outlineWidth: 0.75,
+    }
+
+    const pt = makeResultLayer({
+      id: 'l_pt',
+      name: '省份统计', // 故意重名，验证 data/ 下自动去重
+      source: 'draw',
+      geojson: {
+        type: 'FeatureCollection',
+        features: [
+          { type: 'Feature', properties: { name: '测点A' }, geometry: { type: 'Point', coordinates: [117, 36] } },
+        ],
+      },
+    })
+
+    const exported = await serializeRgisProject(
+      { layers: [poly, pt], navigate: null },
+      { format: 'zip', projectName: '华东分析', workDir },
+    )
+    assert.equal(exported.format, 'zip')
+    assert.ok(exported.pkgBytes && exported.pkgBytes.byteLength > 0)
+    // work/temp 临时组装目录已自动清理，无残留
+    assert.equal(existsSync(join(workDir, 'temp')), false)
+
+    // 区分工程 .zip 与普通 Shapefile .zip
+    assert.equal(isRgisZipBuffer(exported.pkgBytes), true)
+    const fakeShpZip = zipSync({ 'roads.shp': strToU8('shp'), 'roads.dbf': strToU8('dbf') })
+    assert.equal(isRgisZipBuffer(fakeShpZip), false)
+
+    // 校验压缩包目录结构：含 .rgis + data/*.geojson（重名已去重）
+    const entries = unzipSync(exported.pkgBytes)
+    const keys = Object.keys(entries).sort()
+    assert.ok(keys.includes('华东分析.rgis'))
+    const dataKeys = keys.filter((k) => k.startsWith('data/') && k.endsWith('.geojson'))
+    assert.equal(dataKeys.length, 2)
+
+    // 校验 .rgis 内容严格对齐 RustGIS 桌面端规范（dataset.source 相对路径 + 内嵌要素 + 合法 ColorRamp/labels）
+    const doc = JSON.parse(exported.rgisJson)
+    const rgisPoly = doc.maps[0].layers.find((l) => l.dataset.geometry_type === 'Polygon')
+    assert.ok(rgisPoly)
+    assert.match(rgisPoly.dataset.source, /^data\/.*\.geojson$/)
+    assert.equal(rgisPoly.dataset.features.length, 2)
+    assert.equal(rgisPoly.source, undefined)
+    assert.equal(rgisPoly.renderer.Graduated.ramp, 'Ember')
+    assert.equal(rgisPoly.labels.halo, true)
+
+    // 路径 1：免解压直接打开 .zip
+    const direct = await parseRgisProject(exported.pkgBytes)
+    assert.equal(direct.layers.length, 2)
+    assert.equal(direct.layers[0].thematic?.field, '亩产')
+    assert.equal(direct.layers[0].chartSymbol?.type, 'bar')
+    assert.equal(direct.layers[0].visualStyle?.labelField, '名称')
+
+    // 路径 2：解压到另一工作空间目录后读取（并验证清空 features 后仍能沿 data/ 相对路径还原）
+    mkdirSync(join(unpackDir, 'data'), { recursive: true })
+    for (const [k, v] of Object.entries(entries)) {
+      writeFileSync(join(unpackDir, k), v)
+    }
+    const strippedDoc = JSON.parse(exported.rgisJson)
+    for (const l of strippedDoc.maps[0].layers) l.dataset.features = []
+    const unpacked = await parseRgisProject(JSON.stringify(strippedDoc), { baseDir: unpackDir })
+    assert.equal(unpacked.layers.length, 2)
+    assert.equal(unpacked.layers[0].geojson.features.length, 2)
+    assert.equal(unpacked.layers[1].geojson.features.length, 1)
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+    rmSync(unpackDir, { recursive: true, force: true })
+  }
+})
+
+test('saveRgisProjectToWorkspace：生成 {项目名}_duckmap 单文件夹并支持覆盖清理旧 data/ 文件与完整还原', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'dsh-ws-save-'))
+  try {
+    const poly = makeResultLayer({
+      id: 'ws_poly',
+      name: '宁夏县区',
+      source: 'import',
+      geojson: {
+        type: 'FeatureCollection',
+        features: [
+          {
+            type: 'Feature',
+            properties: { 名称: '银川市', 人口: 280 },
+            geometry: { type: 'Polygon', coordinates: [[[106, 38], [107, 38], [107, 39], [106, 39], [106, 38]]] },
+          },
+        ],
+      },
+    })
+    poly.visualStyle = {
+      presetId: 'colorful-border',
+      palette: ['#93c5fd', '#86efac', '#fde68a', '#f9a8d4'],
+      showBorder: true,
+      showLabels: true,
+      labelSize: 'sm',
+      labelField: '名称',
+      fillOpacity: 0.28,
+      strokeWidth: 1.75,
+      strokeColor: '#3b82f6',
+      fillColor: '#93c5fd',
+      labelColor: '#1e293b',
+      labelHaloColor: '#ffffff',
+    }
+    const stalePt = makeResultLayer({
+      id: 'ws_pt_old',
+      name: '旧站点',
+      source: 'import',
+      geojson: {
+        type: 'FeatureCollection',
+        features: [
+          { type: 'Feature', properties: { 站名: 'A' }, geometry: { type: 'Point', coordinates: [106.2, 38.5] } },
+        ],
+      },
+    })
+
+    // 首次保存：包含 2 个图层
+    const saved1 = await saveRgisProjectToWorkspace({ layers: [poly, stalePt], navigate: null }, workDir, {
+      projectName: '宁夏调研',
+    })
+    assert.equal(saved1.projectDirName, '宁夏调研_duckmap')
+    assert.equal(saved1.projectDir, join(workDir, '宁夏调研_duckmap'))
+    assert.equal(saved1.rgisFileName, '宁夏调研.rgis')
+    assert.equal(saved1.dataDirName, 'data')
+    assert.equal(saved1.rgisPath, join(workDir, '宁夏调研_duckmap', '宁夏调研.rgis'))
+    assert.equal(saved1.dataDir, join(workDir, '宁夏调研_duckmap', 'data'))
+    assert.equal(existsSync(saved1.rgisPath), true)
+    assert.equal(existsSync(join(saved1.projectDir, 'data/宁夏县区.geojson')), true)
+    assert.equal(existsSync(join(saved1.projectDir, 'data/旧站点.geojson')), true)
+
+    // 覆盖保存（删除了「旧站点」）：应清理旧 data/ 下已删图层的孤立文件
+    const saved = await saveRgisProjectToWorkspace({ layers: [poly], navigate: null }, workDir, {
+      projectName: '宁夏调研',
+      basemap: { id: 'amap-img' },
+    })
+    assert.equal(saved.projectDirName, '宁夏调研_duckmap')
+    assert.equal(saved.rgisFileName, '宁夏调研.rgis')
+    assert.equal(saved.dataDirName, 'data')
+    assert.equal(saved.dataFiles.length, 1)
+    assert.equal(saved.dataFiles[0], 'data/宁夏县区.geojson')
+    assert.equal(existsSync(join(saved.projectDir, 'data/宁夏县区.geojson')), true)
+    assert.equal(existsSync(join(saved.projectDir, 'data/旧站点.geojson')), false)
+
+    const rgisText = readFileSync(saved.rgisPath, 'utf8')
+    const doc = JSON.parse(rgisText)
+    assert.equal(doc.maps[0].basemap, 'Paper')
+    assert.equal(doc.maps[0].tiles, undefined)
+    assert.equal(doc.metadata.dsh.basemap.id, 'amap-img')
+    assert.equal(doc.maps[0].layers[0].dataset.source, 'data/宁夏县区.geojson')
+    assert.equal(doc.maps[0].layers[0].dataset.features.length, 1)
+    assert.equal(doc.maps[0].layers[0].labels.halo, true)
+
+    // 模拟重开该单文件夹中的 .rgis（清空内嵌 features 验证 data/ 相对路径读取）
+    doc.maps[0].layers[0].dataset.features = []
+    const reloaded = await parseRgisProject(JSON.stringify(doc), { baseDir: saved.projectDir })
+    assert.equal(reloaded.layers.length, 1)
+    assert.equal(reloaded.layers[0].geojson.features.length, 1)
+    assert.equal(reloaded.layers[0].visualStyle?.presetId, 'colorful-border')
+    assert.equal(reloaded.layers[0].visualStyle?.labelField, '名称')
+    assert.equal(reloaded.basemap?.id, 'amap-img')
+    assert.equal(reloaded.basemap?.crs, 'GCJ02')
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('metadata.dsh.basemap 往返、脱敏（天地图保留 {tk}）、RustGIS Paper 兼容及 replace/merge 底图语义', async () => {
+  // 1) 天地图底图：即使传入真实密钥，也绝不泄露，且保留 {tk} 占位模板
+  assert.equal(
+    sanitizeBasemapUrl('https://t0.tianditu.gov.cn/DataServer?T=vec_w&x={x}&y={y}&l={z}&tk=REAL_SECRET_TK_999'),
+    'https://t0.tianditu.gov.cn/DataServer?T=vec_w&x={x}&y={y}&l={z}&tk={tk}',
+  )
+  const stTdt = emptyWebgisState()
+  stTdt.basemap = {
+    seq: 1,
+    id: 'tianditu-vec',
+    name: '天地图',
+    kind: 'raster',
+    url: 'https://t0.tianditu.gov.cn/DataServer?T=vec_w&x={x}&y={y}&l={z}&tk=LEAKED_KEY',
+    labelUrl: 'https://t0.tianditu.gov.cn/DataServer?T=cva_w&x={x}&y={y}&l={z}&tk=LEAKED_KEY',
+    crs: 'WGS84',
+    tileSize: 256,
+    source: 'client',
+  }
+  const expTdt = await serializeRgisProject(stTdt, { projectName: 'TdtProj', format: 'rgis' })
+  assert.ok(!expTdt.rgisJson.includes('LEAKED_KEY'))
+  const tdtDoc = JSON.parse(expTdt.rgisJson)
+  assert.equal(tdtDoc.maps[0].basemap, 'Paper')
+  assert.equal(tdtDoc.maps[0].tiles, undefined)
+  assert.equal(tdtDoc.metadata.dsh.basemap.id, 'tianditu-vec')
+  assert.ok(tdtDoc.metadata.dsh.basemap.url.includes('tk={tk}'))
+  assert.ok(tdtDoc.metadata.dsh.basemap.labelUrl.includes('tk={tk}'))
+
+  const parsedTdt = await parseRgisProject(expTdt.rgisJson)
+  assert.equal(parsedTdt.basemap?.id, 'tianditu-vec')
+  assert.equal(parsedTdt.basemap?.crs, 'WGS84')
+
+  // 2) 自定义 default baseTileUrl（带 Basic Auth 与私有 key）：脱敏且自动识别 WGS84
+  const customMeta = buildRgisBasemapMeta(
+    { id: 'default' },
+    'https://u:p@tiles.mycorp.local/{z}/{x}/{y}.png?apikey=TOPSECRET&v=2',
+  )
+  assert.equal(customMeta?.id, 'default')
+  assert.equal(customMeta?.crs, 'WGS84')
+  assert.ok(!customMeta?.url?.includes('TOPSECRET'))
+  assert.ok(!customMeta?.url?.includes('u:p'))
+  assert.ok(customMeta?.url?.includes('v=2'))
+
+  // 3) OSM Liberty 矢量样式底图往返
+  const expOsm = await serializeRgisProject(emptyWebgisState(), {
+    projectName: 'OsmProj',
+    format: 'rgis',
+    basemap: { id: 'openfreemap-liberty' },
+  })
+  const parsedOsm = await parseRgisProject(expOsm.rgisJson)
+  assert.equal(parsedOsm.basemap?.id, 'openfreemap-liberty')
+  assert.equal(parsedOsm.basemap?.kind, 'style')
+  assert.equal(parsedOsm.basemap?.crs, 'WGS84')
+
+  // 4) applyRgisProjectToState：merge 保留当前底图，replace 恢复工程底图并递增 seq
+  const targetState = emptyWebgisState()
+  targetState.basemap = { seq: 5, id: 'esri-imagery', kind: 'raster', crs: 'WGS84', source: 'client' }
+  const deps = { seqs: { importSeq: 0, navigateSeq: 0, basemapSeq: 2 }, dropLayerResources: () => {} }
+
+  const resMerge = await applyRgisProjectToState(parsedOsm, targetState, 's-1', 'merge', deps)
+  assert.equal(resMerge.basemap, undefined)
+  assert.equal(targetState.basemap?.id, 'esri-imagery')
+  assert.equal(targetState.basemap?.seq, 5)
+
+  const resReplace = await applyRgisProjectToState(parsedOsm, targetState, 's-1', 'replace', deps)
+  assert.equal(resReplace.basemap?.id, 'openfreemap-liberty')
+  assert.equal(targetState.basemap?.id, 'openfreemap-liberty')
+  assert.equal(targetState.basemap?.source, 'project')
+  assert.equal(targetState.basemap?.seq, 6)
+  assert.equal(deps.seqs.basemapSeq, 6)
+})
+
+/** 构造模拟 Cordis 4.1 严格 inject 护栏的 Proxy ctx：直接读未声明服务属性即抛错，只能经 ctx.get(name) 读取。 */
+function makeStrictCordisCtx(services) {
+  const target = {
+    logger: { info() {}, warn() {}, error() {} },
+    get(name) {
+      return services[name]
+    },
+  }
+  return new Proxy(target, {
+    get(t, prop, receiver) {
+      if (prop in t || typeof prop === 'symbol') return Reflect.get(t, prop, receiver)
+      throw new Error(`cannot get property "${String(prop)}" without inject`)
+    },
+  })
+}
+
+test('resolveSessionWorkDirDetailed + readSessionTitleSafe：工作区根目录优先、拒绝 DSH 内部目录且绝不回退 process.cwd()', async () => {
+  const dirWorkspace = mkdtempSync(join(tmpdir(), 'dsh-ws-root-'))
+  const dirAgentSub = mkdtempSync(join(tmpdir(), 'dsh-agent-cd-sub-'))
+  const dirSession = mkdtempSync(join(tmpdir(), 'dsh-session-cwd-'))
+  const dirQueryHeader = mkdtempSync(join(tmpdir(), 'dsh-query-header-'))
+  const dirQueryProj = mkdtempSync(join(tmpdir(), 'dsh-query-proj-'))
+  const dirClientHint = mkdtempSync(join(tmpdir(), 'dsh-client-hint-'))
+  const dirDefault = mkdtempSync(join(tmpdir(), 'dsh-default-cwd-'))
+  const fakeInternalDir = join(tmpdir(), 'fake-home', '.dsh', 'sessions', 'sess-internal')
+  try {
+    // 0) 内部目录护栏校验
+    assert.equal(isInternalDshDir(fakeInternalDir), true)
+    assert.equal(isInternalDshDir(dirWorkspace), false)
+
+    // 1) workspaceRegistry 优先于运行期 cd 后的 agents+workingDirectory.ensure
+    const ctx1 = makeStrictCordisCtx({
+      workspaceRegistry: { list: () => [{ path: dirWorkspace, sessionIds: ['s1'] }] },
+      sessions: { get: (id) => (id === 's1' ? { header: { cwd: dirSession } } : undefined) },
+      agents: { get: (id) => (id === 's1' ? { id } : undefined) },
+      workingDirectory: { ensure: async () => dirAgentSub, defaultDirectory: dirDefault },
+    })
+    assert.throws(() => ctx1.agents, /without inject/)
+    assert.deepEqual(await resolveSessionWorkDirDetailed(ctx1, 's1'), {
+      dir: dirWorkspace,
+      source: 'workspace-registry',
+    })
+
+    // 2) workspaceRegistry 未命中时，sessions.get(id).header.cwd 优先于 workingDirectory.ensure
+    const ctx2 = makeStrictCordisCtx({
+      agents: { get: (id) => (id === 's2' ? { id } : undefined) },
+      sessions: { get: (id) => (id === 's2' ? { header: { cwd: dirSession } } : undefined) },
+      workingDirectory: { ensure: async () => dirAgentSub, defaultDirectory: dirDefault },
+      sessionQuery: { readTitle: async (id) => (id === 's2' ? { title: '北京专题分析' } : undefined) },
+    })
+    assert.deepEqual(await resolveSessionWorkDirDetailed(ctx2, 's2'), {
+      dir: dirSession,
+      source: 'session-header',
+    })
+    assert.equal(await readSessionTitleSafe(ctx2, 's2'), '北京专题分析')
+
+    // 3) sessionQuery.observeSession(id)：优先 header.cwd（非 projection），且释放 observation
+    let disposed = false
+    const ctx3 = makeStrictCordisCtx({
+      sessionQuery: {
+        observeSession: async (id) => (id === 's3'
+          ? {
+              header: { cwd: dirQueryHeader },
+              projections: { values: { workingDirectory: dirQueryProj } },
+              dispose: () => { disposed = true },
+            }
+          : undefined),
+      },
+    })
+    assert.deepEqual(await resolveSessionWorkDirDetailed(ctx3, 's3'), {
+      dir: dirQueryHeader,
+      source: 'session-query-header',
+    })
+    assert.equal(disposed, true)
+
+    // 4) 前 3 项未命中或指向 DSH 内部目录（~/.dsh/sessions/...）时，自动跳过并落到有效源
+    const ctx4 = makeStrictCordisCtx({
+      sessions: { get: () => ({ header: { cwd: fakeInternalDir } }) },
+      agents: { get: (id) => (id === 's4' ? { id } : undefined) },
+      workingDirectory: { ensure: async () => dirAgentSub, defaultDirectory: dirDefault },
+    })
+    assert.deepEqual(await resolveSessionWorkDirDetailed(ctx4, 's4'), {
+      dir: dirAgentSub,
+      source: 'agent-workdir',
+    })
+
+    // 5) 客户端 cwd 提示（仅接受真实存在的绝对路径且非内部目录）；非法/内部提示回退到 defaultDirectory
+    const ctx5 = makeStrictCordisCtx({
+      workingDirectory: { defaultDirectory: dirDefault },
+    })
+    assert.deepEqual(await resolveSessionWorkDirDetailed(ctx5, 's5', dirClientHint), {
+      dir: dirClientHint,
+      source: 'client-cwd-hint',
+    })
+    assert.deepEqual(await resolveSessionWorkDirDetailed(ctx5, 's5', fakeInternalDir), {
+      dir: dirDefault,
+      source: 'default-directory',
+    })
+    assert.deepEqual(await resolveSessionWorkDirDetailed(ctx5, 's5', 'relative/path'), {
+      dir: dirDefault,
+      source: 'default-directory',
+    })
+
+    // 6) 全部未命中（且无有效默认目录）时返回 undefined，绝不静默返回 process.cwd()
+    const ctxEmpty = makeStrictCordisCtx({
+      workingDirectory: { defaultDirectory: fakeInternalDir },
+    })
+    assert.equal(await resolveSessionWorkDirDetailed(ctxEmpty, 's-none'), undefined)
+    assert.equal(await resolveSessionWorkDir(ctxEmpty, ''), undefined)
+
+    // 7) 联合 saveRgisProjectToWorkspace 端到端验证：解析到会话工作区目录后创建 {项目名}_duckmap/
+    const resolvedWorkDir = await resolveSessionWorkDir(ctx2, 's2')
+    const layer = makeResultLayer({
+      id: 'ws_save_layer',
+      name: '示例面图层',
+      source: 'import',
+      geojson: {
+        type: 'FeatureCollection',
+        features: [
+          {
+            type: 'Feature',
+            properties: { 名称: '测试区块', 值: 42 },
+            geometry: { type: 'Polygon', coordinates: [[[116, 39], [117, 39], [117, 40], [116, 40], [116, 39]]] },
+          },
+        ],
+      },
+    })
+    const saved = await saveRgisProjectToWorkspace(
+      { layers: [layer], navigate: null },
+      resolvedWorkDir,
+      { projectName: '北京测试项目', session: { id: 's2', name: await readSessionTitleSafe(ctx2, 's2') } },
+    )
+    assert.equal(saved.projectDirName, '北京测试项目_duckmap')
+    assert.equal(saved.rgisFileName, '北京测试项目.rgis')
+    assert.equal(saved.dataDirName, 'data')
+    assert.equal(existsSync(join(dirSession, '北京测试项目_duckmap', '北京测试项目.rgis')), true)
+    assert.equal(existsSync(join(dirSession, '北京测试项目_duckmap', 'data', '示例面图层.geojson')), true)
+    const parsedBack = await parseRgisProject(readFileSync(saved.rgisPath, 'utf8'), { baseDir: saved.projectDir })
+    assert.equal(parsedBack.layers.length, 1)
+    assert.equal(parsedBack.dsh?.sessionName, '北京专题分析')
+    assert.equal(parsedBack.basemap?.id, 'default')
+  } finally {
+    rmSync(dirWorkspace, { recursive: true, force: true })
+    rmSync(dirAgentSub, { recursive: true, force: true })
+    rmSync(dirSession, { recursive: true, force: true })
+    rmSync(dirQueryHeader, { recursive: true, force: true })
+    rmSync(dirQueryProj, { recursive: true, force: true })
+    rmSync(dirClientHint, { recursive: true, force: true })
+    rmSync(dirDefault, { recursive: true, force: true })
+  }
 })

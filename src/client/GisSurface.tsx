@@ -13,6 +13,7 @@ import {
   usePendingProjectImport,
   type ProjectImportMode,
 } from './file-entry.js'
+import { iframePanesStore } from './html-panes-store.js'
 import type { WebgisT } from './webgis-i18n.js'
 import styles from './webgis.module.css'
 
@@ -47,6 +48,7 @@ function readChatWidth(): number {
 /** 传给懒加载 MapView 的 props（手写镜像，与 MapView.tsx 的入参一致；跨 bundle 走运行参数注入）。 */
 export type GisMapCompProps = {
   sessionId?: string
+  sessionCwd?: string
   t: WebgisT
   onAskProjectImportMode?: (fileName: string) => Promise<ProjectImportMode | null>
 }
@@ -77,6 +79,18 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
   const current = useSessions(
     (s) => Object.values(s.byId).find((r) => (r.retainedBy.mainView ?? 0) > 0)?.id ?? null,
   ) ?? undefined
+  // 当前会话工作区目录（基本类型选择器，兼容 header.cwd 与 projectionValues.workingDirectory）。
+  const currentCwd = useSessions((s) => {
+    const hit = Object.values(s.byId).find((r) => (r.retainedBy.mainView ?? 0) > 0) as
+      | { cwd?: unknown; projectionValues?: { workingDirectory?: unknown } }
+      | undefined
+    const raw = typeof hit?.cwd === 'string' && hit.cwd.trim()
+      ? hit.cwd.trim()
+      : (typeof hit?.projectionValues?.workingDirectory === 'string'
+        ? hit.projectionValues.workingDirectory.trim()
+        : '')
+    return raw || null
+  }) ?? undefined
   // 同上取该会话的 blank（"新对话"判定）；无会话时视为"新对话"。
   const blank = useSessions((s) => {
     const hit = Object.values(s.byId).find((r) => (r.retainedBy.mainView ?? 0) > 0)
@@ -90,7 +104,7 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
   const mode = useWebgisMode(current)
   const entryToast = useFileEntryToast()
   const pendingProject = usePendingProjectImport()
-  syncActiveSessionForFileEntry(current)
+  syncActiveSessionForFileEntry(current, currentCwd)
   const currentRef = useRef<typeof current>(current)
   currentRef.current = current
   const prevCurrent = useRef<typeof current>(current)
@@ -205,6 +219,11 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
       window.removeEventListener('dragend', resetDrag, true)
     }
   }, [pluginEnabled, fileDragging])
+
+  // 同步全局文件拖拽状态到 iframePanesStore：拖拽经过时屏蔽 iframe 指针事件，防止吞掉 drop。
+  useEffect(() => {
+    iframePanesStore.setFileDragging(fileDragging)
+  }, [fileDragging])
 
   // 关闭时清掉当前会话的模式，重新开启后从干净状态恢复（新对话重新弹选择器）。
   useEffect(() => {
@@ -363,6 +382,7 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
     let last = startW
     handle.dataset.dragging = 'true'
     handle.setPointerCapture(e.pointerId)
+    iframePanesStore.setFileDragging(true)
     const onMove = (ev: PointerEvent): void => {
       last = clampChatWidth(startW + (startX - ev.clientX))
       chatWidthRef.current = last
@@ -373,6 +393,7 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
       handle.removeEventListener('pointerup', onUp)
       handle.removeEventListener('pointercancel', onUp)
       delete handle.dataset.dragging
+      iframePanesStore.setFileDragging(false)
       try { localStorage.setItem(CHAT_W_KEY, String(last)) } catch { /* 隐私模式：不持久化 */ }
     }
     handle.addEventListener('pointermove', onMove)
@@ -449,7 +470,7 @@ export function GisSurface(props: GlobalStandardProps & PropsLocale<'webgis'>) {
         onDrop={onMapDrop}
       >
         {MapComp ? (
-          <MapComp sessionId={current} t={t} onAskProjectImportMode={requestProjectImportMode} />
+          <MapComp sessionId={current} sessionCwd={currentCwd} t={t} onAskProjectImportMode={requestProjectImportMode} />
         ) : (
           <div className={styles.gisLoading}>{mapLoading ? t('gis.mapLoading') : t('gis.mapLoadFailed')}</div>
         )}

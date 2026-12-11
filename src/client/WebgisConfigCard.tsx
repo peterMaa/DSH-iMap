@@ -2,10 +2,10 @@ import { useEffect, useState } from 'react'
 import { IconChevronDownOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { VisionConfigSection } from './VisionConfigCard.js'
-import { PostgisConfigSection } from './PostgisConfigCard.js'
-import { AmapConfigSection } from './AmapConfigSection.js'
-import { TiandituConfigSection } from './TiandituConfigSection.js'
-import { OverlayServicesSection } from './OverlayServicesSection.js'
+import { DatabaseSourcesSection } from './DatabaseSourcesSection.js'
+import { BasemapSchemesSection } from './BasemapSchemesSection.js'
+import { OnlineServicesConfigSection } from './OnlineServicesConfigSection.js'
+import { TelemetryConfigSection } from './telemetry/TelemetryConfigSection.js'
 import styles from './webgis.module.css'
 
 /**
@@ -22,6 +22,7 @@ export function WebgisConfigCard({ t }: PropsLocale<'webgis'>) {
   const [loading, setLoading] = useState(true)
   const [toggling, setToggling] = useState(false)
   const [error, setError] = useState('')
+  const [catalogVersion, setCatalogVersion] = useState(0)
 
   useEffect(() => {
     let cancelled = false
@@ -99,13 +100,13 @@ export function WebgisConfigCard({ t }: PropsLocale<'webgis'>) {
             />
           </div>
           {error && <p className={styles.settingsFailed}>{error}</p>}
-          <AmapConfigSection t={t} />
-          <TiandituConfigSection t={t} />
+          <BasemapSchemesSection t={t} catalogVersion={catalogVersion} />
+          <OnlineServicesConfigSection t={t} onCatalogChanged={() => setCatalogVersion((v) => v + 1)} />
+          <DatabaseSourcesSection t={t} />
           <VisionConfigSection t={t} />
-          <PostgisConfigSection t={t} />
-          <OverlayServicesSection t={t} />
+          <TelemetryConfigSection t={t} />
           <div className={styles.settingsAbout}>
-            <span>{t('settings.author', { name: 'Jason' })}</span>
+            <span>{t('settings.author', { name: 'Jason 亚军' })}</span>
             <a href="mailto:myshow@outlook.com">{t('settings.feedback', { email: 'myshow@outlook.com' })}</a>
           </div>
         </div>

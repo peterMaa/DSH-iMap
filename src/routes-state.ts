@@ -12,6 +12,9 @@ import {
 } from './duckdb.js'
 import { pointCoordinatesToGeoArrowTable, pointsToGeoArrowFromIpc, pointsToGeoArrowTable, tableToIpc, wkbRowsToGeoArrowTable } from './geoarrow.js'
 import { arrowCacheGet, arrowCacheSet } from './arrow-cache.js'
+import { buildFullServiceCatalog } from './map-services-catalog.js'
+import { resolveActiveSchemeBaseMaps } from './basemap-schemes.js'
+import { getLayerClipboardSummary } from './layer-clipboard.js'
 import type { RouteApi, RouteHandler } from './route-shared.js'
 
 export const handleState: RouteHandler = (_req, res, _url, _pathname, _sessionId, state, api) => {
@@ -20,11 +23,32 @@ export const handleState: RouteHandler = (_req, res, _url, _pathname, _sessionId
   state.lastClientPollAt = Date.now()
   const datasetLayer = state.layers.find((l) => l.id === 'dataset')
   const tianditu = api.effectiveTianditu()
+  const tile3d = api.effectiveTile3D()
+  const serviceCatalog = buildFullServiceCatalog(api.customServicesCache.get(), {
+    tiandituVector: tianditu.vector,
+    tiandituImagery: tianditu.imagery,
+  })
+  const activeScheme = resolveActiveSchemeBaseMaps(api.basemapSchemesCache.get(), serviceCatalog)
   json(res, {
     baseTileUrl: api.config.baseTileUrl,
+    // 当前启用的基础底图方案（按方案内服务顺序下发，供新打开的 DuckMap 同步底图组合）
+    basemapScheme: {
+      id: activeScheme.schemeId,
+      name: activeScheme.schemeName,
+      maps: activeScheme.maps,
+    },
     // 天地图密钥：客户端据此填充瓦片 URL 的 {tk} 占位（设置页只回掩码，地图渲染仍需完整值）。
     tiandituKey: tianditu.key,
     tiandituServices: { vector: tianditu.vector, imagery: tianditu.imagery },
+    // 3D Tiles 密钥（Cesium Ion / Google 3D Tiles，供客户端 Tile3DLayer 鉴权）。
+    tile3dKeys: {
+      cesiumIonToken: tile3d.cesiumIonToken,
+      googleMapsApiKey: tile3d.googleMapsApiKey,
+    },
+    // HTML iframe 分屏窗格列表与单调序号（支持 Agent 工具打开与跨刷新恢复）。
+    htmlPanes: state.htmlPanes,
+    htmlPaneFocusId: state.htmlPaneFocusId,
+    htmlPanesSeq: state.htmlPanesSeq,
     dataset: state.dataset
       ? {
           name: state.dataset.name,
@@ -34,6 +58,8 @@ export const handleState: RouteHandler = (_req, res, _url, _pathname, _sessionId
       : null,
     // 图层摘要（不含 geojson，避免 1s 轮询传全量数据）；变更检测靠每层 rev。
     layers: state.layers.map(summarize),
+    layerGroups: state.layerGroups,
+    layerClipboard: getLayerClipboardSummary(),
     navigate: state.navigate,
     capture: state.capture ? { seq: state.capture.seq } : null,
     // 出图请求（AI 工具置；客户端见新 seq 打开弹窗预填）与最近一次出图元信息（不含附件 ref，客户端不需要）。
@@ -42,6 +68,8 @@ export const handleState: RouteHandler = (_req, res, _url, _pathname, _sessionId
     referencePrompt: state.referencePrompt,
     // 底图要素导出请求（AI 工具置；客户端见新 seq 后按当前视窗提取并回传 /webgis/basemap-extract）。
     basemapRequest: state.basemapRequest,
+    // 当前会话底图态（导入 .rgis 工程时下发 source='project' + 递增 seq 驱动客户端切换底图）。
+    basemap: state.basemap,
     exportImage: state.exportImage
       ? { id: state.exportImage.id, width: state.exportImage.width, height: state.exportImage.height, title: state.exportImage.title }
       : null,
@@ -119,20 +147,51 @@ export const LAYER_RENDER_ROW_KEY = '__i'
 export const LAYER_RENDER_ID_KEY = '__layer'
 
 export const handleLayerRender: RouteHandler = (_req, res, url, _pathname, _sessionId, state) => {
-  // maplibre 显示的「渲染版」GeoJSON：只带几何 + 稳定行号 __i + 图层标记 __layer，**不带任何属性**。
-  // 属性极重的大图层（dbf 动辄上百 MB）若整层下发，下载+JSON.parse+maplibre 建源会卡数秒甚至卡死；
-  // 地图画几何不需要属性——点开属性/点击浮窗按 __i 走 /webgis/layer-row 按行取。
+  // maplibre 显示的「渲染版」GeoJSON：只带几何 + 稳定行号 __i + 图层标记 __layer，**不带其余属性**；
+  // 按需投影 1~N 个轻量字段：?labelField=<col>、?fields=a,b,c，以及当前图层已启用的分级色彩字段与图表符号字段。
   const id = url.searchParams.get('id') ?? ''
   const layer = state.layers.find((l) => l.id === id)
   if (!layer) return void notFound(res, 'unknown gis layer')
-  const feats = (layer.geojson?.features ?? []) as Array<{ geometry: unknown }>
+
+  const projFields = new Set<string>()
+  const addField = (raw: string | undefined): void => {
+    const f = (raw ?? '').trim()
+    if (f && f.length <= 128 && !f.startsWith('__')) projFields.add(f)
+  }
+  addField(url.searchParams.get('labelField') ?? undefined)
+  const fieldsParam = url.searchParams.get('fields') ?? ''
+  if (fieldsParam) {
+    for (const part of fieldsParam.split(',')) addField(part)
+  }
+  if (layer.thematic?.field) addField(layer.thematic.field)
+  if (layer.chartSymbol?.enabled) {
+    for (const item of layer.chartSymbol.fields) addField(item.field)
+  }
+  const fieldList = [...projFields]
+
+  const feats = (layer.geojson?.features ?? []) as Array<{ geometry: unknown; properties?: Record<string, unknown> | null }>
   const out = {
     type: 'FeatureCollection',
-    features: feats.map((f, i) => ({
-      type: 'Feature',
-      geometry: f.geometry,
-      properties: { [LAYER_RENDER_ROW_KEY]: i, [LAYER_RENDER_ID_KEY]: id },
-    })),
+    features: feats.map((f, i) => {
+      const props: Record<string, unknown> = { [LAYER_RENDER_ROW_KEY]: i, [LAYER_RENDER_ID_KEY]: id }
+      if (fieldList.length > 0 && f.properties) {
+        for (const col of fieldList) {
+          if (!Object.prototype.hasOwnProperty.call(f.properties, col)) continue
+          const val = f.properties[col]
+          if (val == null || val === '') continue
+          if (typeof val === 'number' || typeof val === 'string' || typeof val === 'boolean') {
+            props[col] = val
+          } else {
+            props[col] = String(val)
+          }
+        }
+      }
+      return {
+        type: 'Feature',
+        geometry: f.geometry,
+        properties: props,
+      }
+    }),
   }
   json(res, out)
 }
@@ -312,7 +371,14 @@ export const handleArrowAttr: RouteHandler = (req, res, url, _pathname, _session
         if (k === layer.duckCoords.lon || k === layer.duckCoords.lat || k === DUCK_RID) continue
         attrs[k] = normalizeValue(v)
       }
-      json(res, { ok: true, id, name: layer.name, attrs })
+      const ridNum = Number(row[DUCK_RID])
+      json(res, {
+        ok: true,
+        id,
+        name: layer.name,
+        attrs,
+        ...(Number.isInteger(ridNum) && ridNum >= 0 ? { rid: ridNum } : {}),
+      })
     } catch (err) {
       jsonError(res, 500, `坐标属性查询失败: ${err instanceof Error ? err.message : String(err)}`)
     }

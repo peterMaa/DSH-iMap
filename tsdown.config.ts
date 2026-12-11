@@ -326,6 +326,13 @@ const configs: UserConfig[] = [
     id: `${PLUGIN_ID}/deck`,
   }),
   makeClientConfig({
+    name: `${PLUGIN_ID}/tile3d`,
+    entry: { tile3d: 'lib/client/chunks/tile3d.js' },
+    outDir: 'assets',
+    outFile: 'tile3d.js',
+    id: `${PLUGIN_ID}/tile3d`,
+  }),
+  makeClientConfig({
     name: `${PLUGIN_ID}/draw`,
     entry: { draw: 'lib/client/chunks/draw.js' },
     outDir: 'assets',

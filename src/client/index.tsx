@@ -19,6 +19,8 @@ import { WebgisConfigCard } from './WebgisConfigCard.js'
 import { installConversationFileEntry } from './file-entry.js'
 import { installWebgisLocale, WEBGIS_NS } from './webgis-i18n.js'
 import { bindComposerPrefill } from './composer-prefill.js'
+import { installClientTelemetry } from './telemetry/observers.js'
+import { installDshThemeSync } from './use-dsh-theme.js'
 
 // cordis 服务等待：slots（槽位注册表，由 dsh-client-ui-renderer 提供）与 locale（由
 // dsh-client-locale 提供，实测 0.1.7 仍是 `.provide("locale", ...)`，名字没变）。
@@ -34,6 +36,8 @@ import { bindComposerPrefill } from './composer-prefill.js'
 export const inject = ['slots', 'locale']
 
 export function apply(ctx: Context): void {
+  // 同步 DSH 外观主题（浅色 / 深色 / 跟随系统）至 html[data-duckmap-theme]，早于槽位挂载避免首帧闪烁。
+  ctx.effect(() => installDshThemeSync(ctx), 'webgis: dsh theme sync')
   // 绑定客户端 ctx：导入工程后把「引用原会话」文本预填进输入框（见 composer-prefill.ts）。
   bindComposerPrefill(ctx)
   // 引导自述：客户端半区到底有没有跑起来，只有浏览器控制台知道。
@@ -48,6 +52,7 @@ export function apply(ctx: Context): void {
   installWebgisLocale(ctx)
   console.info('[webgis] locale registered')
   installConversationFileEntry(ctx)
+  installClientTelemetry(ctx)
 
   // WebGIS 插件配置面（启停开关 + 视觉 + 数据库，合并为一张卡）。
   //

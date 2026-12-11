@@ -5,8 +5,32 @@
  * 供 deck 控制器与 MapView 共享，避免把 gis 层类型拉进 deck 层造成循环/重复定义。
  */
 
-/** 与 host 端 geo-processing 的 DisplayMode 一致。points/plane/hex=maplibre；arc/trips/wall/radial=deck.gl。 */
-export type DisplayMode = 'points' | 'plane' | 'hex' | 'arc' | 'trips' | 'wall' | 'radial'
+import type { ChartSymbolSpec, LayerVisualStyle } from '../map-style-presets.js'
+export type {
+  ChartFieldSeries, ChartLabelMode, ChartSizeMode, ChartSymbolSpec, ChartSymbolType,
+  ContinuousColorRamp, ContinuousRampId, LabelSize, LayerVisualStyle, StylePresetId,
+} from '../map-style-presets.js'
+
+/** 与 host 端 geo-processing 的 DisplayMode 一致。points/plane/hex=maplibre；arc/trips/wall/radial/tile3d=deck.gl。 */
+export type DisplayMode = 'points' | 'plane' | 'hex' | 'arc' | 'trips' | 'wall' | 'radial' | 'tile3d' | 'raster'
+
+export interface RasterLayerSpec {
+  kind: 'xyz' | 'wmts' | 'wms'
+  url: string
+  tileSize?: number
+  opacity?: number
+}
+
+/** 与 host 端 geo-processing 的 Tile3DSpec 一致（手写镜像）。 */
+export interface Tile3DSpec {
+  provider: 'url' | 'local' | 'cesium-ion' | 'google'
+  url: string
+  ionAssetId?: number
+  sourcePath?: string
+  pointSize?: number
+  opacity?: number
+  zOffset?: number
+}
 
 /**
  * 与 host 端 thematic.ts 的 ThematicSpec 一致（**手写镜像，两边改一处要改两处**）。
@@ -28,6 +52,12 @@ export interface ThematicSpec {
   /** 断点基于抽样的有效值数（仅 jenks 大图层会出现）。 */
   sampledFrom?: number
   ramp: string
+  /** 是否反转色带。 */
+  reversed?: boolean
+  /** 数值字段最小值（展示首级闭合区间）。 */
+  min?: number
+  /** 数值字段最大值（展示末级闭合区间）。 */
+  max?: number
 }
 
 /** 与 host 端 thematic.ts 的 NO_DATA_COLOR 一致：缺值专用中性灰，永不参与色带。 */
@@ -58,6 +88,14 @@ export interface LayerSummary {
   fillColor?: string
   /** 专题配色（按字段上色）；设置时覆盖 color/fillColor 的填充语义。 */
   thematic?: ThematicSpec
+  /** 地图样式配置（预设模板 / 边界 / 地名标签 / 填充透明度 / 描边宽度 / 自定义三色）。 */
+  visualStyle?: LayerVisualStyle
+  /** 叠加图表符号（饼形/条形，支持多数值字段、按总和缩放或固定、数值/百分比标注）。 */
+  chartSymbol?: ChartSymbolSpec
+  /** 可用作地名标注的属性列名列表（字符串列优先）。 */
+  labelFields?: string[]
+  /** 数值属性列名列表（供分级色彩与图表符号选择字段）。 */
+  numericFields?: string[]
   /** 真实总行数（duckTable 图层 = 内存表行数；图层面板据此显示「共 N 行」抽样标注）。 */
   totalCount?: number
   /** 是否已全量物化（false = geojson 只是抽样，真数据在 duckTable/Arrow 路由）。 */
@@ -66,6 +104,18 @@ export interface LayerSummary {
   renderer?: 'maplibre' | 'deck'
   /** 数据形态：arrow = 走 /webgis/arrow 二进制（大文件 deck 点图层）；geojson = 现有 GeoJSON 拉取。 */
   dataFormat?: 'geojson' | 'arrow'
+  /** 3D Tiles 渲染配置（仅 mode === 'tile3d'）。 */
+  tile3d?: Tile3DSpec
+  /** 在线栅格服务图层配置（仅 mode === 'raster'）。 */
+  raster?: RasterLayerSpec
+  /** 所属分组文件夹 id（可选）。 */
+  groupId?: string
+}
+
+export interface LayerGroup {
+  id: string
+  name: string
+  collapsed?: boolean
 }
 
 /** 与 host 端 PickFeature 约定的要素 payload 结构。 */

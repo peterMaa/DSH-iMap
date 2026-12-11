@@ -11,7 +11,6 @@ import type { MutableRefObject } from 'react'
 import type { GeoJSONSource, Map as MapLibreMap, Point, RasterTileSource } from 'maplibre-gl'
 import styles from './webgis.module.css'
 import { LayerPanel } from './LayerPanel.js'
-import { AttributeDrawer } from './AttributeDrawer.js'
 import type { ExportPrefill } from './ExportMapDialog.js'
 import type { WebgisT } from './webgis-i18n.js'
 import { ensure } from './chunk-loader.js'
@@ -34,12 +33,26 @@ import { SEL_SRC, ensureSelLayers, clearMapSelection, setMapSelection } from './
 import { isScalar, scalarRows, featureTitle, fmtCell, makeAttrTable, buildPopupContent } from './map-popup.js'
 import { queryFeatures, collectCoords, captureMapScreenshot, drawPin, fitToGeoJSON, clearPick, recordPick } from './map-pick.js'
 import type { ScreenshotPayload } from './map-pick.js'
-import { renderKinds, makeRenderLayer, darkenHex, maxDensityOf, hexHeightFor, makeHeatLayer, makeHexLayer, CLUSTER_BASE_RADIUS, shadeColor, clusterColorFor, clusterRadius, makeClusterLayer, makeClusterCountLayer, LAYER_KINDS, ALL_RENDER_SUFFIXES, RENDER_ROW_KEY, RENDER_LAYER_KEY, DECK_MODES, SRC, RID, SRC_HEX, layerShapeKey } from './map-render-spec.js'
+import { renderKinds, makeRenderLayer, makeOutlineLayer, makeLabelLayer, palettePaint, darkenHex, maxDensityOf, hexHeightFor, makeHeatLayer, makeHexLayer, CLUSTER_BASE_RADIUS, shadeColor, clusterColorFor, clusterRadius, makeClusterLayer, makeClusterCountLayer, LAYER_KINDS, ALL_RENDER_SUFFIXES, RENDER_ROW_KEY, RENDER_LAYER_KEY, DECK_MODES, SRC, RID, SRC_HEX, SRC_CHART, layerShapeKey } from './map-render-spec.js'
 import { thematicPaint, type RenderKind, type RenderStyle } from './map-render-spec.js'
+import { clearChartOverlay, syncChartOverlay } from './chart-symbols.js'
+import { pickDefaultLabelField } from '../map-style-presets.js'
+import { showFileEntryToast } from './file-entry.js'
+
+function isValidWgsBbox(b: unknown): b is [number, number, number, number] {
+  if (!Array.isArray(b) || b.length < 4) return false
+  const [w, s, e, n] = b
+  return (
+    typeof w === 'number' && typeof s === 'number' && typeof e === 'number' && typeof n === 'number' &&
+    Number.isFinite(w) && Number.isFinite(s) && Number.isFinite(e) && Number.isFinite(n) &&
+    Math.abs(w) <= 180 && Math.abs(e) <= 180 && Math.abs(s) <= 90 && Math.abs(n) <= 90 &&
+    w <= e && s <= n
+  )
+}
 
 /** 同步器所需的组件绑定（均为 MapView 里的 ref/回调，保持引用稳定）。 */
 export interface LayerSyncHost {
-  gisSeen: MutableRefObject<Record<string, { rev: number; visible: boolean; mode: DisplayMode; color?: string; params?: string; style?: string; shape?: string }>>
+  gisSeen: MutableRefObject<Record<string, { rev: number; visible: boolean; mode: DisplayMode; color?: string; params?: string; style?: string; shape?: string; thematicKey?: string }>>
   dataCache: MutableRefObject<Record<string, FeatureCollection>>
   renderCache: MutableRefObject<Record<string, FeatureCollection>>
   clusterLayerIds: MutableRefObject<Set<string>>
@@ -53,6 +66,8 @@ export interface LayerSyncHost {
   ensureDeck: (map: MapLibreMap) => Promise<DeckController | null>
   /** 样式重建后还原测量几何（useMapMeasure.restoreIfActive）。 */
   restoreMeasure: () => void
+  /** 样式重建后还原跨图层多要素高亮。 */
+  restoreSelection?: () => void
   /** 数据集重载（底图/样式重建后补挂 data 源）。 */
   loadDataset: (map: MapLibreMap, fit?: boolean) => Promise<void>
   /** 最近一轮图层摘要（重建时整轮 force 同步用）。 */
@@ -69,16 +84,37 @@ export interface LayerSync {
 export function createLayerSync(host: LayerSyncHost): LayerSync {
   const {
     gisSeen, dataCache, renderCache, clusterLayerIds, styleRebuildPending, datasetSeen,
-    overlaysRef, deckRef, mapRef, sessionRef, ensureDeck, restoreMeasure, loadDataset, lastLayersRef,
+    overlaysRef, deckRef, mapRef, sessionRef, ensureDeck, restoreMeasure, restoreSelection, loadDataset, lastLayersRef,
     isGcj02Ref,
   } = host
 
-      /** 将缓存中的纯净 WGS-84 GeoJSON 转换为当前底图显示坐标系（GCJ-02 底图自动偏移对齐，WGS-84 底图零拷贝直返）。 */
-      const toDisplayGeoJson = (fc: FeatureCollection): FeatureCollection =>
-        isGcj02Ref?.current ? transformGeoJsonCoords(fc, wgs84ToGcj02) : fc
+      /** 将缓存中的纯净 WGS-84 GeoJSON 转换为当前底图显示坐标系，并确保每个要素携带稳定 __i / __layer 键（便于空间选择回查完整未裁切几何）。 */
+      const toDisplayGeoJson = (fc: FeatureCollection, layerId?: string): FeatureCollection => {
+        const projected = isGcj02Ref?.current ? transformGeoJsonCoords(fc, wgs84ToGcj02) : fc
+        if (!layerId || !Array.isArray(projected.features) || projected.features.length === 0) return projected
+        const firstProps = projected.features[0]?.properties as Record<string, unknown> | null | undefined
+        if (firstProps && typeof firstProps[RENDER_ROW_KEY] === 'number' && firstProps[RENDER_LAYER_KEY] === layerId) {
+          return projected
+        }
+        return {
+          ...projected,
+          features: projected.features.map((f, idx) => ({
+            ...f,
+            properties: {
+              ...(f.properties ?? {}),
+              [RENDER_ROW_KEY]: idx,
+              [RENDER_LAYER_KEY]: layerId,
+            },
+          })),
+        }
+      }
 
       /** 上一次施加的顺序签名（图层 id 序列 + 摘要顺序）。相同则跳过 moveLayer。 */
       let layerOrderSig = ''
+      /** 记录轻量渲染缓存中已投影的属性列集合（开启地名/分级色彩/图表符号时按需增量投影所需列）。 */
+      const renderProjFields: Record<string, Set<string>> = {}
+      /** 记录已向用户提示过渲染失败的 (layerId -> rev)，避免每秒轮询重复刷 toast。 */
+      const failedNotifyRev = new Map<string, number>()
 
       /**
        * 按摘要顺序（数组末尾 = 地图最上层）重排数据层 z-order。
@@ -127,18 +163,59 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
               const r = RID(id, suffix)
               if (map.getLayer(r)) map.removeLayer(r)
             }
+            if (map.getLayer(`gis-${id}-raster`)) map.removeLayer(`gis-${id}-raster`)
+            if (map.getSource(`gis-${id}-raster-src`)) map.removeSource(`gis-${id}-raster-src`)
             if (map.getSource(SRC(id))) map.removeSource(SRC(id))
             if (map.getSource(SRC_HEX(id))) map.removeSource(SRC_HEX(id))
+            clearChartOverlay(map, id)
             clusterLayerIds.current.delete(RID(id, 'cluster'))
             deckRef.current?.removeOut(id)
             delete dataCache.current[id]
             delete renderCache.current[id]
+            delete renderProjFields[id]
+            failedNotifyRev.delete(id)
             delete seen[id]
           }
           // 2) upsert / 变更 / 可见性
           // ⚠️ 每个图层独立 try/catch：切底图（setStyle）后重建期间某个图层失败不应中断其余图层
           // （此前整体 try/catch 会因一个图层异常静默吞掉整轮，导致 OpenFreeMap 等矢量样式切完后图层全部消失）。
           for (const s of summaries) {
+            // Tile3DLayer 由独立懒 chunk（tile3d.js）渲染，不走 MapLibre 或常规 Deck 图表管线
+            if (s.mode === 'tile3d') continue
+            // 会话级在线栅格服务图层（WMS / WMTS / XYZ）：直接挂 MapLibre raster 源/层，参与图层排序与显隐
+            if (s.mode === 'raster' && s.raster?.url) {
+              const srcId = `gis-${s.id}-raster-src`
+              const layId = `gis-${s.id}-raster`
+              const rShape = `raster:${s.raster.url}:${s.raster.tileSize ?? 256}:${s.raster.opacity ?? 0.9}`
+              const prevR = seen[s.id]
+              if (force || !prevR || prevR.shape !== rShape || !map.getLayer(layId)) {
+                if (map.getLayer(layId)) map.removeLayer(layId)
+                if (map.getSource(srcId)) map.removeSource(srcId)
+                map.addSource(srcId, {
+                  type: 'raster',
+                  tiles: [s.raster.url],
+                  tileSize: s.raster.tileSize ?? 256,
+                })
+                map.addLayer({
+                  id: layId,
+                  type: 'raster',
+                  source: srcId,
+                  layout: { visibility: s.visible ? 'visible' : 'none' },
+                  paint: { 'raster-opacity': s.raster.opacity ?? 0.9 },
+                })
+                seen[s.id] = {
+                  rev: s.rev,
+                  visible: s.visible,
+                  color: s.color,
+                  mode: 'raster',
+                  shape: rShape,
+                }
+              } else if (prevR.visible !== s.visible) {
+                map.setLayoutProperty(layId, 'visibility', s.visible ? 'visible' : 'none')
+                seen[s.id] = { ...prevR, visible: s.visible }
+              }
+              continue
+            }
             try {
             const prev = seen[s.id]
             // 内容形态签名：rev 之外还要能感知「同 id 换了数据集/几何/渲染形态」，否则替换 dataset 时常漏变更。
@@ -148,31 +225,66 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
               // maplibre circle 层会给 LineString/Polygon 的每个顶点画圆（表现为散点），必须按几何渲染。
               // 注意：切底图 setStyle 后 data-points 层可能尚未重建，所有 setLayout/setPaint 调用先判存在，避免抛错中断整轮。
               const dmode: DisplayMode = s.mode ?? 'points'
-              const dstyle = JSON.stringify({ r: s.pointRadius, sw: s.pointStrokeWidth, fc: s.fillColor, th: s.thematic ?? null })
+              const dstyle = JSON.stringify({ r: s.pointRadius, sw: s.pointStrokeWidth, fc: s.fillColor, th: s.thematic ?? null, vs: s.visualStyle ?? null, cs: s.chartSymbol ?? null })
+              const dLabelField = s.visualStyle?.labelField || pickDefaultLabelField(s.labelFields)
               const isPointData = (s.geometryTypes ?? []).length > 0
                 && (s.geometryTypes ?? []).every((t) => t === 'Point' || t === 'MultiPoint')
               // data-points 圆点只服务「maplibre 渲染的点数据集」；renderer=deck（>10 万，走 arrow 大数据）的点/线/面
               // 数据集 → 落到下方普通路径走 raw deck / /webgis/arrow（避免 data-points 只画抽样 + 无法分级）。
               if (dmode === 'points' && isPointData && s.renderer !== 'deck') {
+                const vs = s.visualStyle
                 if (map.getLayer('data-points')) {
                   // 恒按 visible 设可见性：从线/面数据集切回点数据集时要恢复显示（此前可能被隐藏）
                   map.setLayoutProperty('data-points', 'visibility', s.visible ? 'visible' : 'none')
-                  // 数据集点样式跟随图层（颜色 + 点位大小 + 描边），此前 data-points 写死蓝色、半径 5
+                  // 数据集点样式跟随图层（颜色 + 点位大小 + 描边 + visualStyle），此前 data-points 写死蓝色、半径 5
                   if (prev?.color !== s.color || prev?.style !== dstyle) {
-                    map.setPaintProperty('data-points', 'circle-color', (s.thematic ? thematicPaint(s.thematic) : (s.fillColor ?? s.color)) as never)
+                    const fillExpr = s.thematic
+                      ? thematicPaint(s.thematic)
+                      : vs?.palette?.length
+                        ? palettePaint(vs.palette)
+                        : (vs?.fillColor ?? s.fillColor ?? s.color)
+                    map.setPaintProperty('data-points', 'circle-color', fillExpr as never)
+                    map.setPaintProperty('data-points', 'circle-opacity', vs ? vs.fillOpacity : 1)
                     map.setPaintProperty('data-points', 'circle-radius', s.pointRadius ?? 2)
-                    map.setPaintProperty('data-points', 'circle-stroke-width', s.pointStrokeWidth ?? 1)
-                    map.setPaintProperty('data-points', 'circle-stroke-color', s.color)
+                    map.setPaintProperty('data-points', 'circle-stroke-width', vs ? (vs.showBorder ? vs.strokeWidth : 0) : (s.pointStrokeWidth ?? 1))
+                    map.setPaintProperty('data-points', 'circle-stroke-color', vs?.strokeColor ?? s.color)
                   }
                 }
-                // 清理 plane/hex/deck 模式残留的渲染层（gis-dataset-heat / gis-dataset-hex / deck）
+                // 清理 plane/hex/deck 模式残留的渲染层（保留 label 与 chart 供地名与图表复用）
                 for (const suffix of ALL_RENDER_SUFFIXES) {
+                  if (suffix === 'label' || suffix === 'chart') continue
                   const r = RID('dataset', suffix)
                   if (map.getLayer(r)) map.removeLayer(r)
                 }
                 if (map.getSource(SRC('dataset'))) map.removeSource(SRC('dataset'))
                 if (map.getSource(SRC_HEX('dataset'))) map.removeSource(SRC_HEX('dataset'))
                 deckRef.current?.removeOut('dataset')
+                // 数据集点层地名标注（直接挂在 'data' source 上）
+                const dLabelId = RID('dataset', 'label')
+                if (vs?.showLabels && dLabelField && map.getSource('data')) {
+                  if (map.getLayer(dLabelId)) map.removeLayer(dLabelId)
+                  map.addLayer(makeLabelLayer(dLabelId, 'data', { color: s.color, visualStyle: vs }, dLabelField, s.visible))
+                } else if (map.getLayer(dLabelId)) {
+                  map.removeLayer(dLabelId)
+                }
+                // 数据集点层叠加图表符号
+                if (prev?.style !== dstyle || prev?.rev !== s.rev || force) {
+                  if (s.chartSymbol?.enabled && s.chartSymbol.fields.length > 0) {
+                    let dfc = dataCache.current['dataset']
+                    if (!dfc) {
+                      const dres = await fetch(sessionUrl(sessionRef.current, '/webgis/dataset'), { cache: 'no-store' })
+                      if (dres.ok) {
+                        dfc = await dres.json() as FeatureCollection
+                        dataCache.current['dataset'] = dfc
+                      }
+                    }
+                    syncChartOverlay(map, 'dataset', dfc ? toDisplayGeoJson(dfc) : null, s.chartSymbol, s.visible)
+                  } else {
+                    clearChartOverlay(map, 'dataset')
+                  }
+                } else if (prev?.visible !== s.visible && map.getLayer(RID('dataset', 'chart'))) {
+                  map.setLayoutProperty(RID('dataset', 'chart'), 'visibility', s.visible ? 'visible' : 'none')
+                }
                 seen[s.id] = { rev: s.rev, visible: s.visible, mode: s.mode, color: s.color, style: dstyle, shape }
                 continue
               }
@@ -200,13 +312,27 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
             const modeChanged = force || (!!prev && prev.mode !== s.mode)
             const paramsChanged = force || (!!prev && prev.params !== (s.modeParams ? JSON.stringify(s.modeParams) : ''))
             const colorChanged = force || (!!prev && prev.color !== s.color)
-            // 样式（点位大小/描边/填充色）及底图坐标系（WGS84 ↔ GCJ02 互切）变更也要触发重建
+            // 样式（点位大小/描边/填充色/地图样式面板/图表符号）及底图坐标系（WGS84 ↔ GCJ02 互切）变更也要触发重建
+            const thematicKey = JSON.stringify(s.thematic ?? null)
+            const thematicChanged = force || (!!prev && prev.thematicKey !== thematicKey)
             const styleKey = JSON.stringify({
               r: s.pointRadius, sw: s.pointStrokeWidth, fc: s.fillColor, th: s.thematic ?? null,
+              vs: s.visualStyle ?? null,
+              cs: s.chartSymbol ?? null,
               gcj: isGcj02Ref?.current ? 1 : 0,
             })
             const styleChanged = force || (!!prev && prev.style !== styleKey)
-            const style: RenderStyle = { color: s.color, pointRadius: s.pointRadius, pointStrokeWidth: s.pointStrokeWidth, fillColor: s.fillColor, thematic: s.thematic }
+            const style: RenderStyle = {
+              color: s.color,
+              pointRadius: s.pointRadius,
+              pointStrokeWidth: s.pointStrokeWidth,
+              fillColor: s.fillColor,
+              thematic: s.thematic,
+              visualStyle: s.visualStyle,
+            }
+            const resolvedLabelField = s.visualStyle?.showLabels
+              ? (s.visualStyle.labelField || pickDefaultLabelField(s.labelFields))
+              : undefined
             // >10 万点图层走「deck 原始数据」路径（host renderer=deck；mode 为原始点时适用，plane/hex 仍走 maplibre）。
             const isRawDeck = s.renderer === 'deck' && mode === 'points'
             // deck 懒加载：首个「需 deck 渲染」的图层（deck 出图 / raw 原始数据路径）出现时才拉 deck.js 建 controller。
@@ -234,41 +360,59 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
               //  - 其余（deck 出图 / raw geojson / plane 热力 / hex 蜂窝：渲染要读属性如 density）→ 仍拉 /webgis/gis-result 全量进 dataCache。
               let geojson: FeatureCollection | null = null
               const useArrow = isRawDeck && s.dataFormat === 'arrow'
-              // 面/线图层（无点）直接渲染只画几何 → 走「渲染轻量」；点/热力/蜂窝/deck/raw 仍全量（弹窗/截图要属性）。
-              const useRenderLight = !useArrow && !isDeckMode && !isRawDeck && mode !== 'plane' && mode !== 'hex'
-                && !kinds.includes('circle') && (kinds.includes('fill') || kinds.includes('line'))
+              // maplibre 直接渲染（点/聚合/线/面）以及 deck raw geojson 回退路径均走「渲染轻量」
+              // /webgis/layer-render（只带几何+__i/__layer+按需投影列），避免 8 万行 × 60 列把浏览器 JSON 解析/内存打爆；
+              // 仅热力/蜂窝/deck 特效模式（需读 density/timestamps 等属性）拉全量 /webgis/gis-result。
+              const useRenderLight = !useArrow && !isDeckMode && mode !== 'plane' && mode !== 'hex'
+                && (kinds.includes('circle') || kinds.includes('fill') || kinds.includes('line'))
               if (useArrow) {
                 // arrow：无需在此拉 geojson（失败兜底由 controller.upsertRaw 自行处理）
               } else if (useRenderLight) {
-                const rfc = renderCache.current[s.id]
+                const wantFields = new Set<string>()
+                if (resolvedLabelField) wantFields.add(resolvedLabelField)
+                if (s.thematic?.field) wantFields.add(s.thematic.field)
+                if (s.chartSymbol?.enabled) {
+                  for (const cf of s.chartSymbol.fields) {
+                    if (cf.field) wantFields.add(cf.field)
+                  }
+                }
+                const cachedSet = renderProjFields[s.id]
+                const missingField = [...wantFields].some((f) => !cachedSet?.has(f))
+                const rfc = missingField ? undefined : renderCache.current[s.id]
                 if (rfc) {
                   geojson = rfc
                 } else {
-                  if (!dataChanged) {
+                  if (!dataChanged && !missingField && !modeChanged) {
                     // 展示方式/样式变了但还没渲染数据（理论不发生）→ 等下一轮再拉
                     continue
                   }
-                  const res = await fetch(sessionUrl(sessionRef.current, `/webgis/layer-render?id=${encodeURIComponent(s.id)}`), { cache: 'no-store' })
-                  if (!res.ok) continue
+                  const mergedFields = new Set<string>([...(cachedSet ?? []), ...wantFields])
+                  const fieldList = [...mergedFields]
+                  const qs = fieldList.length > 0
+                    ? `/webgis/layer-render?id=${encodeURIComponent(s.id)}&fields=${encodeURIComponent(fieldList.join(','))}`
+                    : `/webgis/layer-render?id=${encodeURIComponent(s.id)}`
+                  const res = await fetch(sessionUrl(sessionRef.current, qs), { cache: 'no-store' })
+                  if (!res.ok) throw new Error(`HTTP ${res.status}`)
                   geojson = await res.json() as FeatureCollection
                   renderCache.current[s.id] = geojson
+                  renderProjFields[s.id] = mergedFields
                 }
               } else {
                 const cached = dataCache.current[s.id]
                 if (cached) {
                   geojson = cached
                 } else {
-                  if (!dataChanged) {
+                  if (!dataChanged && !modeChanged) {
                     // mode 变了但还没缓存过数据（理论上不会发生）→ 等下一轮再拉
                     continue
                   }
                   const res = await fetch(sessionUrl(sessionRef.current, `/webgis/gis-result?id=${encodeURIComponent(s.id)}`), { cache: 'no-store' })
-                  if (!res.ok) continue
+                  if (!res.ok) throw new Error(`HTTP ${res.status}`)
                   geojson = await res.json()
                   dataCache.current[s.id] = geojson as FeatureCollection
                 }
               }
-              const displayFc = geojson ? toDisplayGeoJson(geojson) : null
+              const displayFc = geojson ? toDisplayGeoJson(geojson, s.id) : null
               // 结构/选项变更（含 cluster 开关 / 展示方式 / 出图参数）→ 整组重建（maplibre 层或 deck 出图层）
               if (isDeckMode) {
                 // deck 出图：切形态前清掉同 id 的 raw（arrow/geojson）状态，防止 syncRawTiers 把 raw 层画回 deck 出图之上
@@ -280,6 +424,7 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
                 }
                 if (map.getSource(SRC(s.id))) map.removeSource(SRC(s.id))
                 if (map.getSource(SRC_HEX(s.id))) map.removeSource(SRC_HEX(s.id))
+                clearChartOverlay(map, s.id)
                 clusterLayerIds.current.delete(RID(s.id, 'cluster'))
                 deckRef.current?.upsertOut({
                   id: s.id,
@@ -303,9 +448,9 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
                 if (map.getSource(SRC(s.id))) map.removeSource(SRC(s.id))
                 if (map.getSource(SRC_HEX(s.id))) map.removeSource(SRC_HEX(s.id))
                 clusterLayerIds.current.delete(RID(s.id, 'cluster'))
-                // 仅当该 id 已有 raw 注册表且本轮只是样式/可见性变化时才用缓存重建；
-                // 否则一律 upsert（新增/换数据时旧形态没有 raw 表，rebuild 会空转 → 新层不显示）。
-                if (deckRef.current?.hasRaw(s.id) && !dataChanged && !styleChanged) {
+                // 仅当该 id 已有 raw 注册表且本轮只是 visualStyle/可见性变化（非数据、非新专题列）时用缓存重建；
+                // 否则一律 upsert（新增/换数据/换专题字段时需重拉含该列的 Arrow 表）。
+                if (deckRef.current?.hasRaw(s.id) && !dataChanged && !thematicChanged) {
                   deckRef.current.rebuildRaw(s)
                 } else {
                   await deckRef.current?.upsertRaw(s, displayFc)
@@ -320,29 +465,35 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
                 }
                 if (map.getSource(SRC(s.id))) map.removeSource(SRC(s.id))
                 if (map.getSource(SRC_HEX(s.id))) map.removeSource(SRC_HEX(s.id))
+                clearChartOverlay(map, s.id)
                 clusterLayerIds.current.delete(RID(s.id, 'cluster'))
                 if (mode === 'points') {
                   if (clustered) {
-                    map.addSource(SRC(s.id), { type: 'geojson', data: displayFc, cluster: true, clusterRadius: 50, clusterMaxZoom: 16 })
+                    map.addSource(SRC(s.id), { type: 'geojson', data: displayFc, generateId: true, cluster: true, clusterRadius: 50, clusterMaxZoom: 16 })
                     map.addLayer(makeClusterLayer(RID(s.id, 'cluster'), SRC(s.id), s.color))
                     map.addLayer(makeClusterCountLayer(RID(s.id, 'cluster-count'), SRC(s.id)))
                     clusterLayerIds.current.add(RID(s.id, 'cluster'))
                     map.addLayer(makeRenderLayer(RID(s.id, 'circle'), SRC(s.id), 'circle', style, ['!', ['has', 'point_count']]))
+                    if (resolvedLabelField) {
+                      map.addLayer(makeLabelLayer(RID(s.id, 'label'), SRC(s.id), style, resolvedLabelField, s.visible))
+                    }
                   } else {
-                    map.addSource(SRC(s.id), { type: 'geojson', data: displayFc })
+                    map.addSource(SRC(s.id), { type: 'geojson', data: displayFc, generateId: true })
                     for (const kind of kinds) {
                       map.addLayer(makeRenderLayer(RID(s.id, kind), SRC(s.id), kind, style))
                     }
-                    // 面图层默认叠加外轮廓：fill 内边线与填充同色时边界会看不见，压暗描边让每个图斑可辨。
+                    // 面图层叠加外轮廓：支持 visualStyle 边界开关/线色/线宽，缺省保持压暗描边。
                     if (kinds.includes('fill')) {
-                      map.addLayer({
-                        id: RID(s.id, 'outline'), type: 'line', source: SRC(s.id),
-                        paint: {
-                          'line-color': darkenHex(style.fillColor ?? style.color, 0.55),
-                          'line-width': s.pointStrokeWidth ?? 1,
-                        },
-                      })
+                      map.addLayer(makeOutlineLayer(RID(s.id, 'outline'), SRC(s.id), style, s.visible))
                     }
+                    // 地名标签层（位于几何与轮廓之上）
+                    if (resolvedLabelField) {
+                      map.addLayer(makeLabelLayer(RID(s.id, 'label'), SRC(s.id), style, resolvedLabelField, s.visible))
+                    }
+                  }
+                  // 叠加图表符号（饼形 / 条形；位于几何与地名之上，且原生参与 PNG 截图导出）
+                  if (s.chartSymbol?.enabled && s.chartSymbol.fields.length > 0) {
+                    syncChartOverlay(map, s.id, displayFc, s.chartSymbol, s.visible)
                   }
                 } else if (mode === 'plane') {
                   // 平面热力图：maplibre 原生 heatmap 层（GPU 平滑热色，缩放零重算、流畅）
@@ -359,13 +510,23 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
                 }
               }
               if (!prev && !force) {
-                // 首次出现 fit 到图层范围：Arrow 图层没有 geojson，用摘要 bbox。
-                if (displayFc) await fitToGeoJSON(map, displayFc)
-                else if (s.bbox) {
-                  const [w, so, e, n] = s.bbox
-                  const sw = isGcj02Ref?.current ? wgs84ToGcj02(w, so) : [w, so] as [number, number]
-                  const ne = isGcj02Ref?.current ? wgs84ToGcj02(e, n) : [e, n] as [number, number]
-                  map.fitBounds([sw, ne], { padding: 60, maxZoom: 16 })
+                // 首次出现 fit 到图层范围：优先使用服务端已算好的 s.bbox（避免扫描 8 万多边形几十万顶点，
+                // 且在投影坐标/SRID=0 越界时能即时给出可见提示，而不是抛 Invalid LngLat 被静默吞掉）。
+                if (s.bbox) {
+                  if (isValidWgsBbox(s.bbox)) {
+                    const [w, so, e, n] = s.bbox
+                    const sw = isGcj02Ref?.current ? wgs84ToGcj02(w, so) : [w, so] as [number, number]
+                    const ne = isGcj02Ref?.current ? wgs84ToGcj02(e, n) : [e, n] as [number, number]
+                    map.fitBounds([sw, ne], { padding: 60, maxZoom: 16 })
+                  } else {
+                    showFileEntryToast(
+                      'fail',
+                      `图层「${s.name}」坐标超出经纬度范围（疑似投影坐标），请在数据源中指定正确源 SRID`,
+                      7500,
+                    )
+                  }
+                } else if (displayFc) {
+                  await fitToGeoJSON(map, displayFc)
                 }
               }
             }
@@ -392,21 +553,53 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
                 deckRef.current?.rebuildRaw(s)
               }
             } else {
+              const vs = s.visualStyle
+              const showBorder = vs ? vs.showBorder : true
+              const showLabels = !!vs?.showLabels && !!resolvedLabelField
               const renderIds = mode === 'points'
                 ? (clustered ? [RID(s.id, 'cluster'), RID(s.id, 'cluster-count'), RID(s.id, 'circle')] : kinds.map((k) => RID(s.id, k)))
                 : mode === 'plane'
                   ? [RID(s.id, 'heat')]
                   : [RID(s.id, 'hex')]
-              if (!prev || prev.visible !== s.visible) {
+              if (!prev || prev.visible !== s.visible || dataChanged || styleChanged) {
                 for (const r of renderIds) {
-                  if (map.getLayer(r)) map.setLayoutProperty(r, 'visibility', s.visible ? 'visible' : 'none')
+                  if (!map.getLayer(r)) continue
+                  const vis = r === RID(s.id, 'line') ? (s.visible && showBorder) : s.visible
+                  map.setLayoutProperty(r, 'visibility', vis ? 'visible' : 'none')
+                }
+                const outlineId = RID(s.id, 'outline')
+                if (map.getLayer(outlineId)) {
+                  map.setLayoutProperty(outlineId, 'visibility', s.visible && showBorder ? 'visible' : 'none')
+                }
+                const labelId = RID(s.id, 'label')
+                if (map.getLayer(labelId)) {
+                  map.setLayoutProperty(labelId, 'visibility', s.visible && showLabels ? 'visible' : 'none')
+                }
+                const chartId = RID(s.id, 'chart')
+                if (map.getLayer(chartId)) {
+                  map.setLayoutProperty(chartId, 'visibility', s.visible && !!s.chartSymbol?.enabled ? 'visible' : 'none')
                 }
               }
             }
-            seen[s.id] = { rev: s.rev, visible: s.visible, mode: s.mode, color: s.color, params: s.modeParams ? JSON.stringify(s.modeParams) : '', style: styleKey, shape }
+            failedNotifyRev.delete(s.id)
+            seen[s.id] = {
+              rev: s.rev,
+              visible: s.visible,
+              mode: s.mode,
+              color: s.color,
+              params: s.modeParams ? JSON.stringify(s.modeParams) : '',
+              style: styleKey,
+              thematicKey,
+              shape,
+            }
             } catch (err) {
-              // 单图层失败不中断其余图层；记录错误便于排查（本轮跳过，下轮 poll 会重试）。
+              // 单图层失败不中断其余图层；记录错误并向用户浮出可见提示（按 id+rev 去重，避免轮询刷屏）。
               console.warn('[MapView] syncLayers 图层处理失败，跳过', s.id, err)
+              if (failedNotifyRev.get(s.id) !== s.rev) {
+                failedNotifyRev.set(s.id, s.rev)
+                const msg = err instanceof Error ? err.message : String(err)
+                showFileEntryToast('fail', `图层「${s.name}」渲染失败：${msg}`, 6500)
+              }
             }
           }
         } catch (err) {
@@ -439,6 +632,7 @@ export function createLayerSync(host: LayerSyncHost): LayerSync {
           // setStyle 后 deck 出图需重新注入（deck 在 styledata 自动重注入，但注册表里的图层要主动推回，
           // 防止矢量底图切换后弧线/轨迹/围墙/辐射等 deck 出图丢失）。
           deckRef.current?.syncLayers()
+          restoreSelection?.()
         } catch (err) {
           // 样式未就绪等：忽略，下一轮 poll 补齐
           console.warn('[MapView] rebuildAfterStyleLoad 失败', err)

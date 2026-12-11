@@ -11,6 +11,7 @@
  * 未带会话 id 的请求（curl / 无 agent 直调）落入 `anon` 桶，永不回收。
  */
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { BaseMapCrs } from './basemaps.js'
 import type { GeoViewport } from './geo.js'
 import type { GisLayer } from './geo-processing.js'
 
@@ -126,7 +127,58 @@ export interface BasemapExportResult {
   note?: string
 }
 
-/** 单个会话的完整地图状态（默认数据集 + 导航意图 + 最近点击 + 图层注册表）。 */
+/** 会话当前激活的底图状态（客户端切换时同步上报；导入 .rgis 工程时由服务端写回并驱动客户端切换）。 */
+export interface SessionBasemapSpec {
+  /** 单调序号：客户端根据新 seq（配合 source === 'project'）识别工程导入触发的底图切换指令。 */
+  seq: number
+  /** 底图标识（'default' | 'amap-img' | 'tianditu-vec' | 'tianditu-img' | 'esri-imagery' | 'openfreemap-liberty' | 'custom'）。 */
+  id: string
+  name?: string
+  kind?: 'raster' | 'style'
+  /** 脱敏后的瓦片/样式 URL（天地图保留 {tk} 占位，绝不含真实密钥）。 */
+  url?: string
+  /** 脱敏后的注记瓦片 URL（可选）。 */
+  labelUrl?: string
+  crs?: BaseMapCrs
+  tileSize?: number
+  /** 写入来源：'client' = 用户切换底图同步；'project' = 打开 .rgis 工程下发恢复指令。 */
+  source: 'client' | 'project'
+}
+
+/** 服务端大表选中集合令牌（用于未物化 DuckDB 大图层的空间/属性选择与后续按选中导出）。 */
+export interface ServerSelectionToken {
+  id: string
+  layerId: string
+  /** 命中的 DuckDB 稳定行号（__rid）列表（中小规模命中直接缓存行号）。 */
+  rids?: number[]
+  /** 可选：DuckDB SQL WHERE 谓词（大规模命中时按需复算，避免内存持有百万行号）。 */
+  whereSql?: string
+  /** 选中要素总数。 */
+  totalCount: number
+  createdAt: number
+}
+
+/** 地图右侧/底部 iframe 分屏面板条目（宿主机签发只读令牌 URL，客户端沙箱渲染；支持 HTML / 图片 / MP4）。 */
+export interface HtmlPaneEntry {
+  id: string
+  title: string
+  /** 宿主机令牌化只读路由，例如 `/webgis/html-pane/<token>/index.html`。 */
+  url: string
+  /** 媒体形态：html（沙箱 iframe）/ image（图片）/ video（MP4 视频）。 */
+  mediaKind?: 'html' | 'image' | 'video'
+  /** 可选原始宿主机路径（用于去重与展示）。 */
+  sourcePath?: string
+  createdAt: number
+}
+
+/** 单层可折叠图层分组文件夹（随 .rgis 持久化在 metadata.dsh.layerGroups）。 */
+export interface LayerGroup {
+  id: string
+  name: string
+  collapsed?: boolean
+}
+
+/** 单个会话的完整地图状态（默认数据集 + 导航意图 + 最近点击 + 底图 + 服务端选择令牌 + HTML 分屏 + 图层注册表 + 分组）。 */
 export interface WebgisState {
   dataset: DatasetInfo | null
   navigate: NavigateIntent | null
@@ -159,6 +211,18 @@ export interface WebgisState {
   basemapResult: BasemapExportResult | null
   /** 提取失败原因（客户端上报，等待者立刻返回而不用干等超时）。 */
   basemapError: string | null
+  /** 当前会话激活的底图（供工程导出持久化，及重开 .rgis 时驱动客户端自动加载对应底图）。 */
+  basemap: SessionBasemapSpec | null
+  /** 服务端大表选中集合令牌表（key = serverSelectionId），供大图层空间/属性选择与导出选中要素使用。 */
+  selectionTokens: Map<string, ServerSelectionToken>
+  /** 地图分屏 HTML iframe 面板列表（由对话拖入、右键打开或 Agent 工具写入）。 */
+  htmlPanes: HtmlPaneEntry[]
+  /** 最近一次要求聚焦翻页到的 HTML 分屏面板 id。 */
+  htmlPaneFocusId: string | null
+  /** HTML 分屏单调版本号，供客户端轮询做增量同步。 */
+  htmlPanesSeq: number
+  /** 单层可折叠图层分组文件夹列表。 */
+  layerGroups: LayerGroup[]
   /**
    * 图层注册表（source-agnostic）：`dataset` 是基础数据集层，GIS 结果工具（webgis_buffer 等）
    * 产出 `result_<n>` 图层；PostGIS 查询结果产出 `db_<n>`。客户端靠每层的 rev 做变更检测。
@@ -174,6 +238,9 @@ export function emptyWebgisState(): WebgisState {
     dataset: null, navigate: null, pick: null, screenshots: new Map(), capture: null, captureError: null, lastClientPollAt: null,
     exportRequest: null, exportImage: null, exportError: null, referencePrompt: null,
     basemapRequest: null, basemapResult: null, basemapError: null,
+    basemap: null, selectionTokens: new Map(),
+    htmlPanes: [], htmlPaneFocusId: null, htmlPanesSeq: 0,
+    layerGroups: [],
     layers: [],
   }
 }

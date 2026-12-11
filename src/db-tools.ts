@@ -11,10 +11,11 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { BBox, FeatureCollection } from 'geojson'
 import type { DbManager } from './db-manager.js'
+import type { DataSourcesManager } from './datasources-manager.js'
 import type { GisLayer } from './geo-processing.js'
 import { RESULT_COLORS, makeResultLayer } from './geo-processing.js'
 import type { ClusterParam } from './postgis.js'
-import { effectiveCluster, normalizeColor, resolveClusterMode, runQuery } from './postgis.js'
+import { createPool, effectiveCluster, normalizeColor, resolveClusterMode, runQuery } from './postgis.js'
 import { DECK_FROM } from './render-policy.js'
 
 /** 工具层所需的图层注册表状态（index.ts 传入的 state 结构上满足此接口）。 */
@@ -40,6 +41,7 @@ export function registerDbTools(
   ctx: Context,
   stateFor: (sessionId: string | undefined) => DbToolsState,
   db: DbManager,
+  datasources?: DataSourcesManager,
 ): void {
   /** 按本次执行的会话 id 解析其图层注册表操作闭包（查询结果只写回该会话自己的 state）。 */
   const sess = (exec: { agent?: { id?: string } }) => {
@@ -86,6 +88,7 @@ export function registerDbTools(
       + '末尾「使用提示」区分面要素（围栏）表与点要素（POI）表——用户要「缩放到某小区/某地」时优先查面表取围栏。',
     parameters: {
       refresh: { type: 'boolean', description: 'true = 强制重新扫描数据库并更新缓存（默认用缓存，无缓存时自动扫描）' },
+      source: { type: 'string', description: '可选：指定插件设置「数据库源」中的数据源名称或 id；留空使用默认数据源' },
     },
     output: {
       schema: {
@@ -105,6 +108,20 @@ export function registerDbTools(
     isConcurrencySafe: () => false,
     async execute(args) {
       try {
+        const srcParam = typeof args.source === 'string' && args.source.trim() ? args.source.trim() : undefined
+        if (datasources && (srcParam || !db.isConfigured())) {
+          const { source, tables, schemaText: full } = await datasources.listTables(srcParam, args.refresh === true)
+          const schemaText = full.length > MAX_SCHEMA_TEXT
+            ? `${full.slice(0, MAX_SCHEMA_TEXT)}\n…（结构过长已截断，建议用 webgis_db_list_tables 先看表清单）`
+            : full
+          return {
+            ok: true,
+            tables: tables.length,
+            fromCache: false,
+            schemaText,
+            message: `数据源「${source.name}」结构：${tables.length} 个表/视图`,
+          }
+        }
         const { tables, text: full, fromCache } = await db.ensureSchema(args.refresh === true)
         const schemaText = full.length > MAX_SCHEMA_TEXT
           ? `${full.slice(0, MAX_SCHEMA_TEXT)}\n…（结构过长已截断，建议用 webgis_db_list_tables 先看表清单）`
@@ -125,7 +142,9 @@ export function registerDbTools(
   ctx.tools.register(defineTool({
     name: 'webgis_db_list_tables',
     description: '列出数据库中所有表/视图（轻量：表名 + 行数估算 + 几何列）。快速了解有哪些表可用。',
-    parameters: {},
+    parameters: {
+      source: { type: 'string', description: '可选：指定数据源名称或 id；留空使用默认数据源' },
+    },
     output: {
       schema: {
         type: 'object',
@@ -140,8 +159,24 @@ export function registerDbTools(
     },
     timeoutMs: 60000,
     isConcurrencySafe: () => false,
-    async execute() {
+    async execute(args) {
       try {
+        const srcParam = typeof args.source === 'string' && args.source.trim() ? args.source.trim() : undefined
+        if (datasources && (srcParam || !db.isConfigured())) {
+          const { source, tables } = await datasources.listTables(srcParam, false)
+          const list = tables.map((t) => ({
+            schema: t.schema,
+            name: t.name,
+            kind: t.kind,
+            estimatedRows: t.estimatedRows,
+            geometryColumns: t.geometryColumns.map((g) => `${g.column}(${g.type}, SRID ${g.srid})`),
+          }))
+          return {
+            ok: true,
+            tables: list as unknown as JsonValue,
+            message: `数据源「${source.name}」共 ${tables.length} 个表/视图`,
+          }
+        }
         const { tables } = await db.ensureSchema()
         const list = tables.map((t) => ({
           schema: t.schema,
@@ -185,6 +220,7 @@ export function registerDbTools(
       + '数据源路由（就近优先）：仅当用户要查询数据库数据，或当前没有已加载图层时使用本工具；已有加载图层时优先操作图层（先调 webgis_list_layers 确认）。',
     parameters: {
       sql: { type: 'string', required: true, description: '只读 SQL 查询语句（SELECT/WITH/EXPLAIN；系统会按行数阈值自动决定是否加载/聚合）' },
+      source: { type: 'string', description: '可选：指定 PostgreSQL 数据源名称或 id；留空使用默认数据源' },
       cluster: {
         type: 'string',
         enum: ['auto', 'on', 'off'],
@@ -222,13 +258,23 @@ export function registerDbTools(
       const { pushResult } = sess(exec)
       const sql = typeof args.sql === 'string' ? args.sql : ''
       if (!sql.trim()) return { ok: false, message: 'sql 不能为空' }
-      if (!db.isConfigured()) {
-        return { ok: false, message: '未配置 PostgreSQL 连接（请在插件设置 → WebGIS 数据库卡片里填写连接信息）' }
+      const srcParam = typeof args.source === 'string' && args.source.trim() ? args.source.trim() : undefined
+      let customPool: ReturnType<typeof createPool> | null = null
+      let thr = effectiveCluster(db.getConfig().cluster)
+      if (srcParam && datasources) {
+        const ds = await datasources.getSource(srcParam)
+        if (!ds) return { ok: false, message: `未找到数据源「${srcParam}」` }
+        if (ds.type !== 'postgresql') {
+          return { ok: false, message: `数据源「${ds.name}」为 DuckDB 文件，请通过地图「添加 ▸ 数据库源」或本地 DuckDB 工具加载` }
+        }
+        const cfg = await datasources.resolvePgConfig(ds)
+        thr = effectiveCluster(cfg.cluster)
+        customPool = createPool(cfg)
+      } else if (!db.isConfigured()) {
+        return { ok: false, message: '未配置 PostgreSQL 连接（请在插件设置 → 数据库源卡片里填写并测试连接）' }
       }
-      // execute 内实时读阈值（GUI 改过不用重启也生效）
-      const thr = effectiveCluster(db.getConfig().cluster)
       try {
-        const result = await runQuery(db.getPool(), sql, { maxLoad: thr.maxLoad })
+        const result = await runQuery(customPool ?? db.getPool(), sql, { maxLoad: thr.maxLoad })
         // 超过上限：不加载，返回建议（模型转述给用户）
         if (result.status === 'too_many') {
           return {
@@ -304,6 +350,8 @@ export function registerDbTools(
         }
       } catch (err) {
         return { ok: false, message: `查询失败: ${err instanceof Error ? err.message : String(err)}` }
+      } finally {
+        if (customPool) await customPool.end().catch(() => {})
       }
     },
   }))

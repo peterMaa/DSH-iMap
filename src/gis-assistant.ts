@@ -19,6 +19,7 @@ import {
 import { parseXlsxBuffer } from './xlsx-parse.js'
 import { makeResultLayer } from './geo-processing.js'
 import { stripBom } from './text-utils.js'
+import { resolveSessionWorkDir } from './host-workdir.js'
 import type { WebgisState } from './session-state.js'
 
 export const GIS_ASSISTANT_NAME = 'gis-assistant'
@@ -156,21 +157,10 @@ async function resolveAgentFilePath(
 ): Promise<string> {
   const cleaned = rawUrl.trim().replace(/^file:\/\//i, '').replace(/^@/, '')
   if (isAbsolute(cleaned) || /^[a-zA-Z]:[\\/]/.test(cleaned)) return cleaned
-  const hostCtx = ctx as unknown as {
-    agents?: { get?: (id: string) => unknown }
-    workingDirectory?: { ensure?: (agent: unknown, signal?: AbortSignal) => Promise<string> }
-  } | undefined
-  if (agentId && hostCtx?.agents?.get && hostCtx.workingDirectory?.ensure) {
-    try {
-      const live = hostCtx.agents.get(agentId)
-      if (live) {
-        const cwd = await hostCtx.workingDirectory.ensure(live)
-        const cand = resolvePath(cwd, cleaned)
-        if (existsSync(cand)) return cand
-      }
-    } catch {
-      // ignore
-    }
+  const workDir = await resolveSessionWorkDir(ctx, agentId)
+  if (workDir) {
+    const cand = resolvePath(workDir, cleaned)
+    if (existsSync(cand)) return cand
   }
   return resolvePath(process.cwd(), cleaned)
 }

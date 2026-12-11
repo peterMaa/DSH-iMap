@@ -40,7 +40,7 @@ function clientLiveness(state: WebgisState, anonPolledAt?: number | null): strin
     if (anonPolledAt != null && Date.now() - anonPolledAt < 5000) {
       return '（客户端已连接但未关联到本会话 → 会话信息尚未就绪；请先打开一个对话，再重试）'
     }
-    return '（客户端从未拉取过地图状态 → 地图界面没挂载，或当前不在 GIS 模式）'
+    return '（客户端从未拉取过地图状态 → 地图界面没挂载，或当前不在 Web地图模式）'
   }
   const ago = Math.max(0, Math.round((Date.now() - t) / 1000))
   if (ago > 5) return `（客户端已 ${ago} 秒没拉取地图状态 → 界面可能已关闭或掉线）`
@@ -73,7 +73,7 @@ export async function awaitCurrentViewCapture(
       if (state.captureError) return { ok: false, message: `当前视图截图失败：${state.captureError}` }
       if (request.pick) return { ok: true, pick: request.pick }
     }
-    return { ok: false, message: `当前视图截图超时（请确保地图在 GIS 模式可见，或点击地图后再询问）${clientLiveness(state, anonPolledAt)}` }
+    return { ok: false, message: `当前视图截图超时（请确保地图在 Web地图模式可见，或点击地图后再询问）${clientLiveness(state, anonPolledAt)}` }
   } catch (error) {
     if (!signal?.aborted) throw error
     return { ok: false, message: '当前视图截图已取消。' }
@@ -122,7 +122,7 @@ export async function awaitBasemapExtraction(
     }
   }
   state.basemapRequest = null
-  return { ok: false, message: `等待底图要素提取超时（请确认地图在 GIS 模式可见，且当前底图是矢量底图）${clientLiveness(state, anonPolledAt)}` }
+  return { ok: false, message: `等待底图要素提取超时（请确认地图在 Web地图模式可见，且当前底图是矢量底图）${clientLiveness(state, anonPolledAt)}` }
 }
 
 export type ExportWaitResult =

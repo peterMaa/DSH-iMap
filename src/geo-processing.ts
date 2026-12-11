@@ -15,6 +15,10 @@
 import type { BBox, Feature, FeatureCollection, Geometry, MultiPolygon, Point, Polygon } from 'geojson'
 import { DECK_EFFECT_MODES, pickRenderer } from './render-policy.js'
 import type { ThematicSpec } from './thematic.js'
+import {
+  detectLabelFieldsFromProps, detectNumericFieldsFromProps,
+  type ChartSymbolSpec, type LayerVisualStyle,
+} from './map-style-presets.js'
 import { MAX_REGULAR_GRID_CELLS } from './geo-limits.js'
 import { bbox as turfBbox } from '@turf/bbox'
 import { bboxPolygon as turfBboxPolygon } from '@turf/bbox-polygon'
@@ -44,9 +48,34 @@ export const RESULT_COLORS = [
 /**
  * 图层的展示方式（纯渲染选择，不改动图层数据/几何）。
  * points=原始点；plane=平面热力图；hex=蜂窝热力图（maplibre 原生）；
- * arc=弧线图、trips=轨迹图、wall=围墙图、radial=辐射图（deck.gl 渲染）。
+ * arc=弧线图、trips=轨迹图、wall=围墙图、radial=辐射图、tile3d=3D Tiles（deck.gl 渲染）。
  */
-export type DisplayMode = 'points' | 'plane' | 'hex' | 'arc' | 'trips' | 'wall' | 'radial'
+export type DisplayMode = 'points' | 'plane' | 'hex' | 'arc' | 'trips' | 'wall' | 'radial' | 'tile3d' | 'raster'
+
+/** 会话级在线栅格服务图层配置（WMS / WMTS / XYZ，按地图按需叠加）。 */
+export interface RasterLayerSpec {
+  kind: 'xyz' | 'wmts' | 'wms'
+  url: string
+  tileSize?: number
+  opacity?: number
+}
+
+/** 3D Tiles 图层配置（由 Tile3DLayer 懒 chunk 渲染）。 */
+export interface Tile3DSpec {
+  provider: 'url' | 'local' | 'cesium-ion' | 'google'
+  /** HTTP(S) tileset.json URL、宿主机令牌化 /webgis/tiles3d/<token>/tileset.json 或 Cesium/Google URL。 */
+  url: string
+  /** Cesium Ion Asset ID（仅 provider === 'cesium-ion'）。 */
+  ionAssetId?: number
+  /** 原始本地路径（仅展示/去重用）。 */
+  sourcePath?: string
+  /** 点云点径（像素，默认 2）。 */
+  pointSize?: number
+  /** 不透明度（0~1，默认 1）。 */
+  opacity?: number
+  /** 垂直高度偏移（米，默认 0）。 */
+  zOffset?: number
+}
 
 /** deck.gl 出图的可选数值参数（radius=辐射半径米、height=围墙高度米、speed/trail=轨迹、width=线宽像素）。 */
 export type ModeParams = Record<string, number>
@@ -100,6 +129,14 @@ export interface GisLayer extends GeoInput {
    * 与 mode/color 一样属纯展示变更，不改数据、不 bump rev。
    */
   thematic?: ThematicSpec
+  /** 地图样式配置（预设模板 / 边界 / 地名标签 / 填充透明度 / 描边宽度 / 自定义三色）；纯展示变更，不 bump rev。 */
+  visualStyle?: LayerVisualStyle
+  /** 叠加图表符号（饼形/条形，支持多数值字段、按总和缩放或固定、数值/百分比标注）；纯展示变更，不 bump rev。 */
+  chartSymbol?: ChartSymbolSpec
+  /** 探测到的可用作地名标注的属性列名列表（按字符串优先排序，供地图样式面板下拉切换）。 */
+  labelFields?: string[]
+  /** 探测到的数值属性列名列表（供分级色彩与图表符号选择字段）。 */
+  numericFields?: string[]
   /**
    * DuckDB 内存表名（source='csv' 的大文件图层）：建表时写入，供 `webgis_filter_layer` 等
    * 后续筛选工具直接跑 SQL；图层移除 / 清空时对应表被 DROP。仅 host 侧内部使用，不下发客户端。
@@ -117,6 +154,12 @@ export interface GisLayer extends GeoInput {
   renderer: 'maplibre' | 'deck'
   /** 数据形态：arrow=有 Arrow 二进制路由（大文件图层）；geojson=只有 GeoJSON。 */
   dataFormat: 'geojson' | 'arrow'
+  /** 3D Tiles 渲染配置（仅 mode === 'tile3d' 时存在）。 */
+  tile3d?: Tile3DSpec
+  /** 在线栅格服务图层配置（仅 mode === 'raster' 时存在）。 */
+  raster?: RasterLayerSpec
+  /** 所属图层分组 id（可选；单层分组文件夹，随 .rgis 持久化在 metadata.dsh.layerGroups）。 */
+  groupId?: string
 }
 
 /** 下发给客户端的轻量摘要（不含 geojson，避免 1s 轮询传全量数据）。 */
@@ -137,10 +180,17 @@ export interface LayerSummary {
   pointStrokeWidth?: number
   fillColor?: string
   thematic?: ThematicSpec
+  visualStyle?: LayerVisualStyle
+  chartSymbol?: ChartSymbolSpec
+  labelFields?: string[]
+  numericFields?: string[]
   totalCount?: number
   materialized: boolean
   renderer: 'maplibre' | 'deck'
   dataFormat: 'geojson' | 'arrow'
+  tile3d?: Tile3DSpec
+  raster?: RasterLayerSpec
+  groupId?: string
 }
 
 const EMPTY_FC: FeatureCollection = fc([])
@@ -233,6 +283,8 @@ export function makeResultLayer(opts: {
    *  缺省回退 geojson（抽样子集）bbox。duck 大图层的 geojson 只是显示抽样，
    *  其 bbox 必须代表完整数据，viewport 裁剪/工具消息/导出才不至于被抽样误导。 */
   fullBbox?: BBox | null
+  /** 可选渲染器偏好：大面/线图层（如 3 万+ 数据库多边形）可显式走 deck GPU 渲染，避开 MapLibre geojson-vt 瓶颈。 */
+  preferRenderer?: 'maplibre' | 'deck'
 }): GisLayer {
   const geojson = cleanFeatureCollection(normalizeFC(opts.geojson))
   // 渲染路由：判断依据 = 真实行数（duckTable 图层传 totalCount=内存表行数，geojson 只是抽样），不能只看 featureCount。
@@ -252,14 +304,19 @@ export function makeResultLayer(opts: {
   }
   const DECKABLE_GEOM = new Set(['Point', 'MultiPoint', 'LineString', 'MultiLineString', 'Polygon', 'MultiPolygon'])
   const deckableGeom = geomKinds.size > 0 && [...geomKinds].every((k) => DECKABLE_GEOM.has(k))
-  const renderer: 'maplibre' | 'deck' = rendered === 'user-choice'
-    ? 'maplibre'
-    : rendered === 'deck' && (DECK_EFFECT_MODES.has(mode) || deckableGeom) ? 'deck' : 'maplibre'
+  const renderer: 'maplibre' | 'deck' = opts.preferRenderer === 'deck' && deckableGeom
+    ? 'deck'
+    : rendered === 'user-choice'
+      ? 'maplibre'
+      : rendered === 'deck' && (DECK_EFFECT_MODES.has(mode) || deckableGeom) ? 'deck' : 'maplibre'
   // 数据形态：走 deck 的图层（点/线/面，threads 已用 node 内置 shim 解决 bundle 加载）从 Arrow 路由取数，
   // 海量面按 zoom 分级走 arrow 二进制 + GeoArrowPolygonLayer（worker earcut）。其余一律 geojson。
   // 多几何族（families>1）禁 Arrow：arrow 路由只编码单族会静默丢其它族，回退 geojson 一族一层渲染。
   const multiFamily = !!opts.families && opts.families.length > 1
   const dataFormat: 'geojson' | 'arrow' = renderer === 'deck' && !!opts.duckTable && !multiFamily ? 'arrow' : 'geojson'
+  const sampleProps = geojson.features.slice(0, 120).map((f) => f?.properties as Record<string, unknown> | null | undefined)
+  const { fields: detectedLabelFields } = detectLabelFieldsFromProps(sampleProps, 60)
+  const detectedNumericFields = detectNumericFieldsFromProps(sampleProps, 120)
   return {
     id: opts.id,
     name: opts.name,
@@ -277,6 +334,8 @@ export function makeResultLayer(opts: {
     materialized,
     renderer,
     dataFormat,
+    ...(detectedLabelFields.length > 0 ? { labelFields: detectedLabelFields } : {}),
+    ...(detectedNumericFields.length > 0 ? { numericFields: detectedNumericFields } : {}),
     ...(opts.totalCount !== undefined ? { totalCount: opts.totalCount } : {}),
     ...(opts.modeParams ? { modeParams: opts.modeParams } : {}),
     ...(opts.duckTable ? { duckTable: opts.duckTable } : {}),
@@ -287,7 +346,17 @@ export function makeResultLayer(opts: {
 
 /** 摘掉 geojson 得到下发给客户端的摘要（duckTable/duckCoords/duckGeom 是 host 内部句柄，不下发）。 */
 export function summarize(layer: GisLayer): LayerSummary {
-  const { geojson: _geojson, duckTable: _duckTable, duckCoords: _duckCoords, duckGeom: _duckGeom, ...rest } = layer
+  const { geojson, duckTable: _duckTable, duckCoords: _duckCoords, duckGeom: _duckGeom, ...rest } = layer
+  if ((!rest.labelFields || !rest.numericFields) && geojson?.features?.length) {
+    const sampleProps = geojson.features.slice(0, 120).map((f) => f?.properties as Record<string, unknown> | null | undefined)
+    const labelFields = rest.labelFields ?? detectLabelFieldsFromProps(sampleProps, 60).fields
+    const numericFields = rest.numericFields ?? detectNumericFieldsFromProps(sampleProps, 120)
+    return {
+      ...rest,
+      ...(labelFields.length > 0 ? { labelFields } : {}),
+      ...(numericFields.length > 0 ? { numericFields } : {}),
+    }
+  }
   return rest
 }
 

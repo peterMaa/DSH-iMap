@@ -53,6 +53,7 @@ export function registerChunk(name: string, api: ChunkApi): void {
 const CHUNK_FILES: Record<string, string> = {
   gis: 'gis.js',
   deck: 'deck.js',
+  tile3d: 'tile3d.js',
   draw: 'draw.js',
   export: 'export.js',
 }

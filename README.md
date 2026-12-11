@@ -1,17 +1,22 @@
 # DuckMap
 
-A WebGIS plugin for **DeepSeek Harness (DSH)** that puts a working map inside the
-conversation: the model loads data, reads the map, and runs spatial analysis through
-dialogue. This repository is a fork of [`dsh-webgis`](https://github.com/Mekansm1/DSH-WebGIS)
-by **Frank Wang**, aimed at one-tap mapping — fewer round trips between "I have data"
-and "it is on the map".
+A WebGIS plugin for **DeepSeek Harness (DSH)** that embeds an interactive map directly
+inside the conversation: load data in one tap, inspect and style layers visually, run
+spatial analysis through dialogue, and exchange projects seamlessly with **RustGIS**.
 
-- Every tool result becomes a live layer the next tool can keep processing.
-- Large files and database results stay responsive: count first, render in tiers,
-  materialize on demand.
-- Basemaps are readable too: rivers, roads, buildings, place names and POIs can be
-  extracted from the vector basemap into normal analysable layers.
+This repository is a fork of [`dsh-webgis`](https://github.com/Mekansm1/DSH-WebGIS) by
+**Frank Wang**, evolved around **one-tap mapping** — minimizing the distance between
+"I have a file or table" and "it is styled, analyzed, and exportable on the map".
+
+- Every tool result becomes a live layer that subsequent tools and UI controls can keep processing.
+- Large datasets stay smooth: count first, render in tiers via DuckDB + GeoArrow + deck.gl, materialize on demand.
+- Rich cartography right in the browser: 8 single-symbol presets, graduated choropleth ramps, and HiDPI pie/bar chart overlays.
+- Bidirectional **RustGIS (`.rgis` / `.rgisx` / `.rgispkg`)** project interoperability and publication-ready PNG map export.
+- Vector basemaps are readable data: rivers, roads, buildings, place names, and POIs can be extracted from the current view into analyzable layers.
+
 Author: Jason · Feedback: [myshow@outlook.com](mailto:myshow@outlook.com)
+
+---
 
 ## Compatibility
 
@@ -20,14 +25,16 @@ Author: Jason · Feedback: [myshow@outlook.com](mailto:myshow@outlook.com)
 | DSH | `0.2.2` line — built and verified against `0.2.2-rc.5` |
 | Node.js | `>= 24.9.0` |
 | DSH surface | Web profile (`webServer` service) |
-| DuckDB runtime | `@duckdb/node-api` with its prebuilt platform binding (no compile step) |
+| DuckDB runtime | `@duckdb/node-api` with prebuilt platform bindings (no native compile step) |
 
-The plugin identifier is `dsh-duckmap` (display name **DuckMap**) everywhere: package name, the loader row in
-`cordis.patch.yml`, the browser module id, and the map surface registration.
+The plugin identifier is **`dsh-duckmap`** (display name **DuckMap**) everywhere: package
+name, loader row in `cordis.patch.yml`, browser module id, and map surface registration.
+
+---
 
 ## Install
 
-This fork is not published to npm; it is installed from a local checkout.
+This fork is installed from a local checkout (not published to npm):
 
 ```bash
 git clone https://github.com/peterMaa/DSH-iMap.git
@@ -38,208 +45,180 @@ npm run build
 
 Then, in DSH:
 
-1. **Plugins** → **Add plugin** → pick the checkout directory above (the folder
-   containing `package.json` and `lib/`).
-2. Restart DSH, or open a new session, so the new plugin generation is loaded.
-3. Start a conversation and switch to **GIS mode** from the session header.
+1. **Plugins** → **Add plugin** → select the checkout directory above (containing `package.json` and `lib/`).
+2. Restart DSH or start a new session to load the plugin.
+3. Start a conversation and choose **Web Map mode (Web地图模式)** in the mode picker, or switch anytime between **Standard mode (常规模式)** and **Web Map mode (Web地图模式)** from the session header toggle.
 
-The profile links the checkout instead of copying it: **do not delete or move the
-folder** afterwards. To update, `git pull && npm install && npm run build`, then
-restart.
+> The DSH profile links the local checkout rather than copying it — **do not move or delete
+> the folder** afterwards. To update: `git pull && npm install && npm run build`, then restart DSH.
+>
+> Building against a different DSH release: align the `@deepseek-ai/dsh-*` versions in
+> `devDependencies` before `npm install`, while keeping `peerDependencies` (`^0.2.2-rc.1`)
+> broad enough for patch upgrades.
 
-> Building against a different DSH release: align the `@deepseek-ai/dsh-*` entries in
-> `devDependencies` with that release before `npm install`, and keep the
-> `peerDependencies` range (`^0.2.2-rc.1`) wide enough for the patch-level upgrades.
+---
 
-## Quick start
+## Quick Start
 
-1. Open DeepSeek Harness and start a conversation.
-2. Switch to GIS mode.
-3. Choose the task workspace.
-4. Ask, for example: *"Load `xxx.geojson` and show it on the map."*
+1. Open DeepSeek Harness and start a new conversation.
+2. Select **Web Map mode (Web地图模式)** (or drag a spatial/Excel file onto the left wake zone while in **Standard mode (常规模式)**).
+3. Drop a `.geojson`, `.shp`/`.zip`, `.csv`, `.xlsx`/`.xls`, or `.rgis`/`.rgispkg` file onto the map — or ask in chat:
+   - *"Load `sales.xlsx` onto the map and classify by revenue."*
+   - *"Show these points as a hex heatmap and run Moran's I."*
+   - *"Export the rivers in the current view."*
+
+---
 
 ## Highlights
 
-- 🗺️ **Conversational GIS** — load data, navigate, analyse and style by asking.
-- 🚀 **Large data** — million-row CSVs and six-figure database results stay smooth.
-- 🧮 **Analysis toolbox** — buffer, overlay, kernel density, Moran's I and LISA,
-  Gini, Shannon entropy, Getis-Ord Gi\*, average nearest neighbour, OD matrices,
-  hex-bin and planar heatmaps.
-- 🛰️ **Basemap as data** — extract current-view waterways, roads, buildings and POIs
-  into layers you can measure and analyse.
-- 🖌️ **Manual workflows** — draw points / lines / polygons, reorder layers, import
-  and export SHP / CSV / GeoJSON.
-- 🔌 **Multiple sources** — local files, PostGIS, the basemap itself, and online
-  WMTS / WMS / XYZ services.
+- 🗺️ **Conversational GIS + Built-in GIS Assistant Skill** — load, geocode, filter, analyze, style, and export via natural dialogue (`skills/gis-assistant`).
+- ⚡ **One-Tap Mapping & Smart Excel/Address Ingestion** — drag-and-drop onto the map or right-click files in chat (**用 GIS 窗口打开**); auto-detects Chinese/English coordinate columns, skips cover/summary rows, and automatically geocodes coordinate-free tables (offline China province/city/county polygons + optional AMap Web Service API for street/POI addresses).
+- 🎨 **Interactive Symbology Drawer (地图样式 / 符号系统)** — switch between **Single Symbol** (8 curated presets, borders, CJK place-name labels, opacity, stroke width, custom colors) and **Graduated Colors** (Jenks / Quantile / Equal Interval, 8 continuous color ramps, ramp reversal, per-class fill override), plus **Pie & Bar Chart Symbols**.
+- 💾 **RustGIS Project Interoperability** — one-click **Save (保存)** to `.rgis` (auto-packages `.rgispkg` ZIP when unmaterialized DuckDB layers exceed 100k rows) and **Open (打开)** with **Append (追加到当前地图)** or **Clear & Reopen (清空并重新打开)** choice + cross-session reference prefill.
+- 🖼️ **Publication-Ready Map Export (出图)** — collapsible layout panel with title, legend, north arrow, scale bar, attribution, viewport/full extent, 1080p/4K & 2× HiDPI re-render, and one-click **Export (导出)** PNG or **Send to Agent (发给 Agent)**.
+- 🚀 **Massive Data Engine** — DuckDB in-memory tables + GeoArrow IPC + deck.gl GPU layers keep million-row CSVs and six-figure PostGIS results smooth.
+- 🛰️ **Curated Basemaps & Automatic GCJ-02 Alignment** — AMap Vector (default, key-free) & Imagery with transparent WGS-84 ↔ GCJ-02 reprojection, Tianditu Vector & Imagery, OSM Liberty, Esri Imagery, plus custom WMTS / WMS / XYZ overlays.
+
+---
 
 ## Features
 
-### Compute — analysis by dialogue
+### 1. Symbology & Chart Overlays (地图样式 / 符号系统)
 
-Ask *"show this as a hex heatmap"* or *"which points fall inside this polygon?"* and
-the model chains the appropriate tools:
+Right-click any layer (or click its `⋯` button) and choose **Map style (地图样式)** to open
+the single-instance right-side symbology drawer (mutually exclusive with **View attributes**):
 
-- **Construct** — buffer, centroid, convex hull, bounding box, dissolve, simplify,
-  explode, smooth, regular grid, Voronoi, OD matrix.
+- **Single Symbol (单一符号)**
+  - **8 Quick-Select Presets**: `简单线条` (Simple Lines, default), `缤纷边界` (Pastel Mosaic), `赛博霓虹` (Cyber Neon), `极光冰蓝` (Aurora Ice), `森林大地` (Forest Earth), `暖阳热土` (Warm Sunset), `高对比度` (High Contrast, tuned for satellite imagery), and `优雅紫韵` (Royal Prism). Multi-feature palette presets cycle via MapLibre expressions with zero extra attribute bandwidth.
+  - **Borders & Place-Name Labels**: toggle borders (`边界显示`), toggle labels (`显示地名`) with auto-detected default field + manual field selector dropdown, S/M/L font sizes (`11 / 13 / 16 px`), and local CJK ideograph rendering (`PingFang SC` / `Microsoft YaHei` / `Noto Sans CJK SC`).
+  - **Live 60fps Sliders & Custom Colors**: fill opacity (`0%–100%`), stroke width (`0–5 px`, step `0.25 px`), and stroke / fill / label color pickers with automatic contrast halo selection.
+- **Graduated Colors (分级色彩)**
+  - Auto-detects numeric attribute columns; supports **Natural Breaks (Jenks)**, **Quantile**, and **Equal Interval** classification (`2–12` classes).
+  - **8 Continuous Color Ramps** (`YlOrRd`, `GnBu`, `YlGn`, `Purples`, `Blue-Yellow-Red`, `Greys`, `Turbo`, `Viridis`) with smooth RGB interpolation and one-click **Reverse ramp (反转色带)**.
+  - **Per-Class Fill Override**: click any class swatch directly, or choose **All classes / a specific range** in the fill target picker to customize individual class colors without recomputing breaks.
+- **Chart Symbols (叠加图表符号)**
+  - Overlay **Pie (饼形)** or **Bar (条形)** charts directly on polygons, lines, or points (anchored at polygon interior centroids / midpoints).
+  - Add multiple numeric fields with individual series colors; scale charts **by total sum (按总和缩放, min/max px)** or **fixed size (固定)**; choose from 4 label modes (**None / Value / Percent / Value & Percent**); customize background plate and outline.
+  - Rendered via 2× HiDPI Canvas2D into MapLibre native `symbol` layers so charts pan at 60fps and are automatically captured in PNG map exports.
+
+### 2. Layer Panel, Drawing & Measurement
+
+- **Header Toolbar** (ordered left to right): **Open (打开)** → **New (新建)** → **Export (出图)** → **Save (保存)** → **Clear (清空)** (prompts *"您要清空所有图层吗？"* with **Back / Confirm** before clearing).
+- **Flexible Panel**: collapsible to a floating pill under the zoom controls, draggable, and resizable via right/bottom/corner handles (double-click edge to reset).
+- **Layer Context Menu (`⋯` or right-click)**: **View attributes (查看属性)** (paginated table), **Map style (地图样式)**, **Export GeoJSON / CSV / SHP**, and **Delete layer (删除图层)**; drag rows to change z-order (top of list = top of map).
+- **Drawing Toolbar (`新建`)**: lazily loads Terra Draw for points, lines, polygons, Bézier curves, and vertex snapping.
+- **Measurement & Viewport Readout**: measure polyline distance and closed-polygon perimeter/area with vertex snapping; double-click the bottom zoom/coordinate bar to jump directly to exact `zoom / lng / lat`.
+
+### 3. RustGIS Project Interoperability (`.rgis` / `.rgisx` / `.rgispkg`)
+
+- **Save (`保存`)**: exports a RustGIS Format 2 `.rgis` JSON project preserving layer order (automatically reversed between DuckMap top-at-end and RustGIS top-at-0), single/graduated/unique renderers (strictly mapped to RustGIS official `ColorRamp` variants), labels, transparency, chart symbols, camera viewport, and credential-sanitized overlay tiles. Automatically upgrades to a `.rgispkg` ZIP archive when any unmaterialized DuckDB layer exceeds `100,000` rows.
+- **Open (`打开` / drag-and-drop / `webgis_import_project`)**: validates `format <= 2`, capability requirements, and safe relative paths; prompts to **Append to Current Map (追加到当前地图)** or **Clear & Reopen (清空并重新打开)**; optionally prefills a cross-session reference prompt when opening a project saved from another conversation.
+
+### 4. Map Export (出图)
+
+- Collapsible **Layers (图层)** and **Layout & Output (版式与输出)** sections with live summary headers and instant canvas preview.
+- Configure title, legend (reflecting `visualStyle` colors and sampling notes), north arrow, scale bar, attribution note, extent (current view vs. all visible layers), output size (window / 1920px / 4K), and 2× crisp re-render.
+- Download directly as PNG (**导出**) or upload into the active conversation for visual inspection (**发给 Agent**).
+
+### 5. Spatial Compute — Analysis by Dialogue
+
+Ask *"show this as a hex heatmap"* or *"which points fall inside this polygon?"* and the
+model chains the appropriate tools:
+
+- **Construct** — buffer, centroid, convex hull, bounding box, dissolve, simplify, explode, smooth, regular grid, Voronoi, OD matrix.
 - **Overlay** — clip, intersect, difference, union.
 - **Query** — attribute filter, spatial join, select by location.
-- **Transform** — WGS84 ↔ Web Mercator reprojection.
-- **Spatial statistics** — kernel density, ANN, global Moran's I, local LISA, Gini,
-  Shannon entropy, Getis-Ord Gi\* hotspots.
-- **Visualization** — points, planar heatmap, hex bins, arcs, trips, walls, radial;
-  colors, sizes and stroke widths adjustable.
-- **Thematic colouring** — natural breaks, quantiles, equal intervals, user-defined
-  ranges, or one colour per category; surplus categories ask before colouring.
-- **Attribute editing** — set values in bulk, add columns, assign sequence numbers.
-- **Layer management** — list, hide, delete, reorder (drag, or move via dialogue).
+- **Transform** — WGS84 ↔ Web Mercator reprojection, plus automatic WGS-84 ↔ GCJ-02 display alignment on AMap basemaps.
+- **Spatial statistics** — kernel density, average nearest neighbor (ANN), global Moran's I, local LISA, Gini, Shannon entropy, Getis-Ord Gi\* hotspots.
+- **Visualization** — points, supercluster clustering, planar heatmap, hex bins, arcs, trips, walls, radial, graduated/categorical thematic coloring.
+- **Attribute editing** — bulk set values, add columns, assign sequence numbers.
+- **Layer & project management** — list, hide, delete, reorder, import/export `.rgis` / `.rgispkg`.
 
-Indices ask before computing: a statistics request first reports candidate fields,
-missing values and the geometry family, then waits for confirmation instead of
-picking a field on its own.
+> Statistics tools confirm candidate fields, missing values, and geometry families before
+> running rather than silently guessing a column.
 
-### Read the basemap
+### 6. Read Vector Basemaps as Data
 
-Vector basemaps carry real feature data. Extracting features from the current view
-turns what you see into layers:
+Extract real vector features visible in the current viewport into normal layers:
 
-> - "Export the map data in the current view" → three layers: points / lines / polygons
-> - "Export the rivers in this view" → one layer, same-named segments merged
+> - *"Export the map data in the current view"* → points / lines / polygons layers
+> - *"Export the rivers in this view"* → merged waterway layer
 
-Extracted layers behave like imported data. This is a viewport extraction, not bulk
-export: vector tiles are cut by zoom level, so POIs and buildings generally appear
-only at city zoom. For bulk data use Geofabrik or Overpass and import a file.
+### 7. Basemaps & Online Data Services
 
-### Draw and manage
+- **Built-in Basemaps (2 groups, 6 maps)**:
+  - **Vector (矢量)**: `高德地图` (default, no key required, auto GCJ-02 aligned), `天地图` (requires Tianditu `tk`), `OSM Liberty`
+  - **Imagery (影像)**: `高德影像`, `天地图影像` (requires Tianditu `tk`), `Esri影像`
+- **Custom Overlays**: add online **WMTS / WMS / XYZ** raster services (with `{z}/{x}/{y}` and `{bbox-epsg-3857}` templating) from plugin settings.
 
-- The classic / GIS mode switch lives in the session header; the choice is per session.
-- The layer panel lists datasets, analysis results, database results and imports with
-  show/hide, delete, and drag-to-reorder (top of the list = top of the map).
-- The Create button opens a drawing toolbar: points, lines, polygons, Bézier
-  smoothing, and snapping to existing vertices.
-- Right-click a layer to inspect attributes, export GeoJSON / CSV / SHP, or delete it.
-- Import SHP (`.shp` / `.zip`), CSV or GeoJSON; CSV detects a WKT geometry column and
-  otherwise falls back to longitude / latitude columns.
+### 8. Massive Data Loading
 
-### Maps and data services
+*Count first, render in tiers, materialize on demand:*
 
-- Basemap switcher: Carto Light / Dark / Voyager, OpenFreeMap, satellite imagery.
-- Online overlays: WMTS / WMS / XYZ raster services, with `{bbox-epsg-3857}`
-  templating for WMS.
-- Source routing: prefer layers already on screen and query the database only when
-  needed — the model does not invent data.
+- **Local CSV / GeoJSON / SHP / Excel (>100k rows → DuckDB)**: ingested once into an in-memory DuckDB table; served to the browser via zoom-tiered, viewport-cropped **GeoArrow IPC** binary streams and rendered with **deck.gl** (`GeoArrowScatterplotLayer` / `GeoArrowPathLayer` / `GeoArrowPolygonLayer` with self-hosted earcut worker). Full-table SQL filtering, attribute queries, and LRU eviction keep memory bounded.
+- **PostGIS**: read-only transactions with statement timeouts, `count`-first tiering, and automatic `ST_Transform` to EPSG:4326.
+- **Transparent Sampling**: sampled layers always report total vs. displayed counts in the UI and export legends.
 
-## Massive data loading
-
-The rule is *count first, render in tiers, materialize on demand* — never push
-everything to the browser at once.
-
-- **Local CSV (DuckDB)** — loaded once into an in-memory table, then filtered at
-  millisecond speed; large files start as a sampled, clustered view while the full
-  table stays available for SQL, attribute and polygon-fence filtering. Coordinates
-  are read in columnar chunks to build geometry directly, avoiding million-scale
-  JavaScript row objects. LRU eviction plus a memory limit guard the host.
-- **PostGIS** — read-only queries, `count` first to decide whether and how to load,
-  automatic `ST_Transform` to 4326, statement timeout and read-only transactions.
-- **Sampling is visible** — a layer showing a sample says so, and statistics derived
-  from it are flagged. A sample is never presented as the full dataset.
-- **Rendering** — deck.gl GPU paths (hex columns, wall extrusions, OD arcs) keep
-  hundreds of thousands of rows smooth to zoom, filter and analyse.
+---
 
 ## Configuration
 
-Settings → Plugins → the **dsh-duckmap** tab, or the plugin row config in
-`cordis.patch.yml`:
+Open **Settings → Plugins → DuckMap** (or configure `dsh-duckmap` in `cordis.patch.yml`):
 
 | Key | Purpose |
 | --- | --- |
-| `baseTileUrl` | Default raster basemap tiles |
-| `tiandituKey` | Tianditu key for 天地图矢量 / 天地图影像 (fallback for the GUI setting) |
-| `vision.provider` / `vision.model` | Vision model used to read map screenshots when the conversation model is text-only |
-| `defaultDataset` | Optional dataset loaded at startup |
-| PostGIS host / port / database / user / password | Database connection for the SQL tools |
-| DuckDB thresholds and memory limit | Sampling and memory behavior for large layers |
+| `baseTileUrl` | Default raster basemap URL template (defaults to AMap Vector tiles) |
+| `amapKey` | Optional AMap Open Platform Web Service Key (`lbs.amap.com`) for street/POI geocoding & precise district polygons (basemap browsing needs no key) |
+| `tiandituKey` | Optional Tianditu access key (`console.tianditu.gov.cn`) enabling Tianditu Vector & Imagery basemaps |
+| `referenceOnImport` | Whether importing a `.rgis` project from another session prefills a session reference prompt (default `true`) |
+| `vision.provider` / `vision.model` | Vision model delegated to analyze map screenshots when the primary chat model is text-only |
+| `defaultDataset` | Optional dataset path/URL loaded on startup |
+| `postgis.*` | PostgreSQL/PostGIS connection & row-count tier thresholds |
+| `duckdb.*` | DuckDB memory limit and sampling thresholds |
 
-Passwords are handed to DSH's credential store rather than written to disk in
-plaintext. Tianditu is configured under Settings → Plugins → **DuckMap** → 天地图:
-choose the vector and/or imagery service and enter your key from
-[console.tianditu.gov.cn](https://console.tianditu.gov.cn). The key is stored in
-DSH's credential store and the settings page shows only its first 4 and last 4
-characters on return visits; `tiandituKey` in `cordis.patch.yml` remains a
-fallback.
+Sensitive credentials (`amapKey`, `tiandituKey`, PostGIS password) are stored encrypted in
+DSH's credential store and masked in the UI.
 
-### Locate points from a map screenshot
+---
 
-1. `webgis_get_pick` with `refresh: true, describe: false` captures the view and
-   returns a screenshot id.
-2. `webgis_locate_map_points` asks the vision model for 0–1 normalized positions in
-   that image, then converts them to WGS84 using the viewport saved with the capture.
-3. `webgis_create_point` adds the converted points as one new layer, keeping the
-   screenshot id, normalized coordinates and `vision-estimate` source as attributes.
+## Architecture & Lazy Loading
 
-Coordinates are visual estimates; if the model cannot find the target it returns an
-empty list rather than a guess.
+The client uses a strict **5-bundle lazy-loading architecture** (`tsdown.config.ts`) so
+normal conversations pay minimal startup overhead:
 
-### Create features from coordinates
+- `lib/client.js` (~178 kB) — lightweight shell (mode toggle, mode selector, settings card, chat file drag/context entry, i18n dictionary).
+- `assets/gis.js` — loaded on demand when entering **Web Map mode** (MapLibre GL, `MapView`, `LayerPanel`, `StyleDrawer`, `AttributeDrawer`, chart symbol renderer).
+- `assets/deck.js` — loaded only when a layer needs deck.gl GPU rendering (>100k GeoArrow layers or arc/trips/wall/radial charts).
+- `assets/draw.js` — loaded only when clicking **New (新建)** to open the drawing toolbar (Terra Draw).
+- `assets/export.js` — loaded only when clicking **Export (出图)** or triggered by `webgis_export_map`.
 
-`webgis_create_point`, `webgis_create_line` and `webgis_create_polygon` accept WGS84
-`[longitude, latitude]`. Polygons close their outer ring automatically and reject
-self-intersections and zero-area rings. Use `points` for several points in one layer.
+---
 
-### Example prompts
-
-> - "Load this `xxx.shp` onto the map."
-> - "Are these points clustered? Show them as a hex heatmap."
-> - "Filter the points that fall inside `region B`."
-> - "Export the map data in the current view."
-> - "Is the population of these counties clustered or random?" (runs Moran's I)
-> - "Capture the current map, find three visible landmarks and add them to a layer."
-
-## What this fork changes
-
-Relative to `dsh-webgis` 0.2.2:
-
-- **One identifier, `dsh-duckmap`** — package name, loader row, browser module id, lazy
-  chunk ids and map surface id all agree, so the plugin can be installed from source
-  as a single unit.
-- **Harness baseline** — `devDependencies` pinned to the DSH release the plugin is
-  built against (`0.2.2-rc.5` at the time of writing), with the peer range left at
-  `^0.2.2-rc.1` so patch-level harness upgrades do not break activation.
-- This README, rewritten for the fork: it no longer instructs an npm install of
-  `dsh-webgis` (published as [`dsh-webgis`](https://www.npmjs.com/package/dsh-webgis)
-  upstream).
-
-The upstream feature history (0.1.1 → 0.2.2) is unchanged by the fork; see the
-[upstream project](https://github.com/Mekansm1/DSH-WebGIS) for the origin.
-
-## Origin and credit
-
-Upstream plugin: **dsh-webgis** by **Frank Wang** (`cywanghn@gmail.com`), which this
-fork builds on in full. The fork keeps the upstream MIT license and the original
-author credit; the changes above are the fork's own.
-
-## Development
+## Development & Testing
 
 ```bash
 npm install
-npm run typecheck   # host + client type check
-npm run build       # tsc, client bundles (tsdown), asset copy
-npm test            # build, then the test suite
+npm run typecheck   # host + client strict TypeScript checks
+npm run build       # tsc (host + client), 5 tsdown bundles + purity check, asset copy
+npm test            # build + test suite
 ```
 
-`lib/` and generated files under `assets/` are build output; the client bundles are
-registered through DSH's module loader, so a rebuild plus a restart (or page reload)
-is what picks up front-end changes.
+Targeted unit test suites (no external DSH runtime required):
 
-## Roadmap
+```bash
+node --test tests/map-style-presets.test.mjs tests/rgis-project.test.mjs tests/export-layout.test.mjs tests/imap-features.test.mjs tests/basemaps.test.mjs tests/thematic.test.mjs tests/layer-order.test.mjs
+```
 
-- Phase 1 (in progress): 2D map-vision understanding — what is where, and where is this.
-- Phase 2 (in progress): conversational operation and analysis, closing the
-  load → analyse → visualise loop.
-- Phase 3 (long term): genuine 3D-world understanding — buildings, terrain, occlusion
-  and spatial relations, not just a description of a picture.
+`lib/` and generated files under `assets/` are build artifacts. After rebuilding, restart
+DSH (or reload the page for client-only changes) to pick up updates.
 
-> The 3D visuals available today (hex columns, wall extrusions, OD arcs) are the
-> starting point, not the goal.
+---
+
+## Origin & Credit
+
+Built upon **`dsh-webgis`** by **Frank Wang** (`cywanghn@gmail.com`), retaining the MIT
+license and original upstream credit. See the [upstream repository](https://github.com/Mekansm1/DSH-WebGIS)
+for the original 0.1.1 → 0.2.2 history.
 
 ## License
 

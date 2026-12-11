@@ -85,6 +85,8 @@ export interface DbGeometryColumn {
   type: string
   srid: number
   dimension: number
+  /** 该几何列是否建有空间索引（GiST / SP-GiST / BRIN）。 */
+  hasSpatialIndex?: boolean
 }
 
 export interface DbTableInfo {
@@ -248,6 +250,33 @@ export async function scanSchema(pool: Pool): Promise<DbTableInfo[]> {
     }
   } catch {
     /* 查询失败（无权限等）则跳过兜底 */
+  }
+
+  // 探测空间索引（GiST / SP-GiST / BRIN）：多几何字段表默认优先选中带空间索引的几何列
+  const spatialIdxKeys = new Set<string>()
+  try {
+    const idxRes = await pool.query(`
+      SELECT ns.nspname AS table_schema,
+             tbl.relname AS table_name,
+             att.attname AS column_name
+      FROM pg_index ix
+      JOIN pg_class idx ON idx.oid = ix.indexrelid
+      JOIN pg_am am ON am.oid = idx.relam
+      JOIN pg_class tbl ON tbl.oid = ix.indrelid
+      JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+      JOIN pg_attribute att ON att.attrelid = tbl.oid AND att.attnum = ANY(ix.indkey)
+      WHERE am.amname IN ('gist', 'spgist', 'brin')
+        AND ns.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')`)
+    for (const r of idxRes.rows as Array<{ table_schema: string; table_name: string; column_name: string }>) {
+      spatialIdxKeys.add(`${r.table_schema}.${r.table_name}.${r.column_name}`)
+    }
+  } catch {
+    /* 无索引元数据权限时忽略 */
+  }
+  for (const g of geomCols) {
+    if (spatialIdxKeys.has(`${g.tableSchema}.${g.tableName}.${g.column}`)) {
+      g.hasSpatialIndex = true
+    }
   }
 
   const colsRes = await pool.query(`
@@ -581,15 +610,37 @@ export function buildFeatures(
   return { type: 'FeatureCollection', features }
 }
 
-/** 把非 JSON 原生的列值规整成可序列化值（Date/Buffer/bigint → 字符串）。 */
-export function sanitizeValue(v: unknown): unknown {
+/** 把非 JSON 原生的列值递归规整成可序列化值（Date/Buffer/bigint/嵌套对象均保证 JSON 安全）。 */
+export function sanitizeValue(v: unknown, seen?: WeakSet<object>): unknown {
   if (v == null) return null
   if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return v
-  if (typeof v === 'bigint') return Number(v)
+  if (typeof v === 'bigint') {
+    if (v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(v)
+    return v.toString()
+  }
   if (v instanceof Date) return v.toISOString()
   if (Buffer.isBuffer(v)) return v.toString('hex')
   if (v instanceof Uint8Array) return Buffer.from(v).toString('hex')
-  if (typeof v === 'object') return v
+  if (Array.isArray(v)) {
+    const tracker = seen ?? new WeakSet<object>()
+    if (tracker.has(v)) return '[Circular]'
+    tracker.add(v)
+    return v.map((item) => sanitizeValue(item, tracker))
+  }
+  if (typeof v === 'object') {
+    const tracker = seen ?? new WeakSet<object>()
+    if (tracker.has(v)) return '[Circular]'
+    tracker.add(v)
+    try {
+      const out: Record<string, unknown> = {}
+      for (const [k, x] of Object.entries(v)) {
+        out[k] = sanitizeValue(x, tracker)
+      }
+      return out
+    } catch {
+      return String(v)
+    }
+  }
   return String(v)
 }
 

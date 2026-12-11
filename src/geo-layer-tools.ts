@@ -437,7 +437,7 @@ export function registerLayerTools(ctx: Context, rt: GeoToolRuntime): void {
 
   ctx.tools.register(defineTool({
     name: 'webgis_set_render_mode',
-    description: COMMON + '切换指定图层的展示方式/出图效果（仅改变显示、不改动图层数据，也不重新计算）：points=原始点；plane=平面热力图（maplibre 原生 heatmap 平滑热色）；hex=蜂窝热力图（六边形柱，柱高=密度，地图自动俯仰到 60°）；arc=弧线图（deck.gl，线图层每段首尾点连弧，OD 流向图）；trips=轨迹图（deck.gl，整条路径静态显示 + 白色高亮头点从起点缓缓走到终点）；wall=围墙图（deck.gl，面图层拉伸成 3D 半透明围栏/行政区划/AOI 块，突出区域）；radial=辐射图（deck.gl，点图层绕点画米制半径圆，表示影响范围/突出目标点）。几何要求：plane/hex/radial 需点要素、arc/trips 需线要素、wall 需面要素。可选 params：radius=辐射半径（米，radial 生效）、height=围墙高度（米，wall 生效）、width=线宽（像素，arc/trips 线宽、wall 描边宽）、speed=轨迹速度（trips 生效）、greatCircle=弧线沿地球表面最短路径大圆 0/1（arc 生效）、flow=弧线按流量字段（flow/value/volume/count）映射粗细深浅 0/1（arc 生效）。适用于任何图层。',
+    description: COMMON + '切换指定图层的展示方式/出图效果（仅改变显示、不改动图层数据，也不重新计算）：points=原始点；plane=平面热力图（maplibre 原生 heatmap 平滑热色）；hex=蜂窝热力图（六边形柱，柱高=密度，地图自动俯仰到 60°）；arc=弧线图（deck.gl，线图层每段首尾点连弧，OD 流向图）；trips=轨迹图（@deck.gl/geo-layers 原生 TripsLayer GPU 渐变发光拖尾动画，支持时间戳与底部播放时间轴，可选叠加半透明全路径底线）；wall=围墙图（deck.gl，面图层拉伸成 3D 半透明围栏/行政区划/AOI 块，突出区域）；radial=辐射图（deck.gl，点图层绕点画米制半径圆，表示影响范围/突出目标点）。几何要求：plane/hex/radial 需点要素、arc/trips 需线要素、wall 需面要素。可选 params：radius=辐射半径（米，radial 生效）、height=围墙高度（米，wall 生效）、width=线宽（像素，arc/trips 线宽、wall 描边宽）、speed=轨迹速度（trips 生效）、trail=轨迹拖尾长度（trips 生效，缺省为周期的 15%）、fadeTrail=拖尾渐变 1 开 0 关（trips 生效，默认 1）、basePath=叠加半透明全路径静态底线 1 开 0 关（trips 生效，默认 0）、greatCircle=弧线沿地球表面最短路径大圆 0/1（arc 生效）、flow=弧线按流量字段（flow/value/volume/count）映射粗细深浅 0/1（arc 生效）。适用于任何图层。',
     parameters: {
       layer: LAYER_PARAM,
       mode: {
@@ -449,7 +449,9 @@ export function registerLayerTools(ctx: Context, rt: GeoToolRuntime): void {
       height: { type: 'number', description: '围墙图高度（米），仅 wall 生效，缺省按图层 bbox 自动推算' },
       width: { type: 'number', description: '线宽（像素）：弧线/轨迹线宽，或围墙图描边宽，仅 arc/trips/wall 生效，缺省 2~3' },
       speed: { type: 'number', description: '轨迹动画速度，仅 trips 生效，缺省 0.1' },
-      trail: { type: 'number', description: '（已废弃）轨迹拖尾长度，轨迹图已改为全路径静态线 + 移动头点，此参数不再生效' },
+      trail: { type: 'number', description: '轨迹拖尾长度（与时间戳同单位，仅 trips 生效，缺省为周期的 15%）' },
+      fadeTrail: { type: 'number', description: '轨迹拖尾透明度渐变，仅 trips 生效，1 开 0 关，缺省 1' },
+      basePath: { type: 'number', description: '是否叠加半透明全路径静态底线，仅 trips 生效，1 开 0 关，缺省 0' },
       greatCircle: { type: 'number', description: '弧线沿地球表面最短路径（大圆，OD 流向标准画法），仅 arc 生效，1 开 0 关，缺省 0' },
       flow: { type: 'number', description: '弧线按流量字段（flow/value/volume/count，取首个数值）映射线宽与颜色深浅，仅 arc 生效，1 开 0 关，缺省 0' },
     },
@@ -478,6 +480,8 @@ export function registerLayerTools(ctx: Context, rt: GeoToolRuntime): void {
       if (typeof args.width === 'number') params.width = args.width
       if (typeof args.speed === 'number') params.speed = args.speed
       if (typeof args.trail === 'number') params.trail = args.trail
+      if (typeof args.fadeTrail === 'number') params.fadeTrail = args.fadeTrail
+      if (typeof args.basePath === 'number') params.basePath = args.basePath
       if (typeof args.greatCircle === 'number') params.greatCircle = args.greatCircle
       if (typeof args.flow === 'number') params.flow = args.flow
       const err = applyMode(layer, mode, params)

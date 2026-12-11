@@ -11,6 +11,8 @@ import { useSyncExternalStore } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import { sessionUrl } from './sessionUrl.js'
 import { webgisModeStore } from './webgisMode.js'
+import { detectClientMediaKind, iframePanesStore, type ServerHtmlPaneEntry } from './html-panes-store.js'
+import { isRgisZipBytes } from '../map-style-presets.js'
 
 export const DuckMap_DRAG_MIME = 'application/x-dsh-duckmap-file'
 const DSH_FILE_DRAG_MIME = 'application/x-dsh-file'
@@ -19,11 +21,23 @@ const DSH_FILE_DRAG_MIME = 'application/x-dsh-file'
 export const GIS_FILE_EXT_RE = /\.(xlsx|xls|csv|geojson|json|shp|zip|kml|gpkg|gdb|tab|mif|rgis|rgisx|rgispkg)$/i
 /** RustGIS 工程文件扩展名（导入前弹框由用户选择追加或清空重开）。 */
 export const RGIS_FILE_EXT_RE = /\.(rgis|rgisx|rgispkg)$/i
+/** HTML / 多媒体（图片、MP4）文件扩展名（支持拖入/右键在地图分屏面板中打开）。 */
+export const HTML_FILE_EXT_RE = /\.(html?|png|jpe?g|gif|webp|svg|mp4)$/i
 
 export function isGisSupportedFile(nameOrPath: string | null | undefined): boolean {
   if (!nameOrPath || typeof nameOrPath !== 'string') return false
   const clean = nameOrPath.split(/[?#]/)[0]?.trim() ?? ''
   return GIS_FILE_EXT_RE.test(clean)
+}
+
+export function isHtmlFile(nameOrPath: string | null | undefined): boolean {
+  if (!nameOrPath || typeof nameOrPath !== 'string') return false
+  const clean = nameOrPath.split(/[?#]/)[0]?.trim() ?? ''
+  return HTML_FILE_EXT_RE.test(clean)
+}
+
+function isGisOrHtmlFile(nameOrPath: string | null | undefined): boolean {
+  return isGisSupportedFile(nameOrPath) || isHtmlFile(nameOrPath)
 }
 
 export function isRgisProjectFile(nameOrPath: string | null | undefined): boolean {
@@ -39,43 +53,75 @@ export interface PendingProjectPrompt {
   resolve: (mode: ProjectImportMode | null) => void
 }
 
-let projectPromptState: PendingProjectPrompt | null = null
-const projectPromptListeners = new Set<() => void>()
+interface FileEntrySharedStore {
+  projectPromptState: PendingProjectPrompt | null
+  projectPromptListeners: Set<() => void>
+  toastState: FileEntryToast | null
+  toastTimer: ReturnType<typeof setTimeout> | null
+  toastListeners: Set<() => void>
+  activeCurrentSessionId: string | undefined
+  activeCurrentCwd: string | undefined
+}
+
+/**
+ * 跨 chunk 共享状态单例：shell（lib/client.js，挂载 GisSurface）与懒 chunk
+ * （assets/gis.js，挂载 MapView / LayerPanel；assets/export.js，挂载 ExportMapDialog）
+ * 为独立 tsdown 产物；若用模块局部变量，懒 chunk 触发的 showFileEntryToast 不会通知
+ * GisSurface 里的 useFileEntryToast。挂到 globalThis 后各 chunk 共享同一套状态与订阅者。
+ */
+function getSharedFileEntryStore(): FileEntrySharedStore {
+  const g = globalThis as unknown as { __dshWebgisFileEntryStore?: FileEntrySharedStore }
+  if (!g.__dshWebgisFileEntryStore) {
+    g.__dshWebgisFileEntryStore = {
+      projectPromptState: null,
+      projectPromptListeners: new Set<() => void>(),
+      toastState: null,
+      toastTimer: null,
+      toastListeners: new Set<() => void>(),
+      activeCurrentSessionId: undefined,
+      activeCurrentCwd: undefined,
+    }
+  }
+  return g.__dshWebgisFileEntryStore
+}
 
 function emitProjectPrompt(): void {
-  for (const fn of projectPromptListeners) fn()
+  for (const fn of getSharedFileEntryStore().projectPromptListeners) fn()
 }
 
 /** 订阅待确认的 .rgis 工程导入弹框状态（由 GisSurface 统一渲染）。 */
 export function usePendingProjectImport(): PendingProjectPrompt | null {
   return useSyncExternalStore(
     (fn) => {
-      projectPromptListeners.add(fn)
+      const store = getSharedFileEntryStore()
+      store.projectPromptListeners.add(fn)
       return () => {
-        projectPromptListeners.delete(fn)
+        store.projectPromptListeners.delete(fn)
       }
     },
-    () => projectPromptState,
+    () => getSharedFileEntryStore().projectPromptState,
   )
 }
 
 /** 弹框请用户选择「追加到当前地图」或「清空并重新打开」；取消返回 null。 */
 export function requestProjectImportMode(fileName: string): Promise<ProjectImportMode | null> {
-  if (projectPromptState) {
-    const prev = projectPromptState
-    projectPromptState = null
+  const store = getSharedFileEntryStore()
+  if (store.projectPromptState) {
+    const prev = store.projectPromptState
+    store.projectPromptState = null
     prev.resolve(null)
   }
   return new Promise<ProjectImportMode | null>((resolve) => {
-    projectPromptState = { name: fileName, resolve }
+    store.projectPromptState = { name: fileName, resolve }
     emitProjectPrompt()
   })
 }
 
 export function resolveProjectImportMode(mode: ProjectImportMode | null): void {
-  if (!projectPromptState) return
-  const cur = projectPromptState
-  projectPromptState = null
+  const store = getSharedFileEntryStore()
+  if (!store.projectPromptState) return
+  const cur = store.projectPromptState
+  store.projectPromptState = null
   emitProjectPrompt()
   cur.resolve(mode)
 }
@@ -91,32 +137,30 @@ export interface FileEntryToast {
   text: string
 }
 
-let toastState: FileEntryToast | null = null
-let toastTimer: ReturnType<typeof setTimeout> | null = null
-const toastListeners = new Set<() => void>()
-let activeCurrentSessionId: string | undefined
-
-export function syncActiveSessionForFileEntry(sessionId: string | undefined): void {
-  activeCurrentSessionId = sessionId
+export function syncActiveSessionForFileEntry(sessionId: string | undefined, cwd?: string | undefined): void {
+  const store = getSharedFileEntryStore()
+  store.activeCurrentSessionId = sessionId
+  store.activeCurrentCwd = cwd
 }
 
 function setEntryToast(next: FileEntryToast | null, autoHideMs = 0): void {
-  if (toastTimer) {
-    clearTimeout(toastTimer)
-    toastTimer = null
+  const store = getSharedFileEntryStore()
+  if (store.toastTimer) {
+    clearTimeout(store.toastTimer)
+    store.toastTimer = null
   }
-  toastState = next
-  for (const fn of toastListeners) fn()
+  store.toastState = next
+  for (const fn of store.toastListeners) fn()
   if (next && autoHideMs > 0) {
-    toastTimer = setTimeout(() => {
-      toastState = null
-      toastTimer = null
-      for (const fn of toastListeners) fn()
+    store.toastTimer = setTimeout(() => {
+      store.toastState = null
+      store.toastTimer = null
+      for (const fn of store.toastListeners) fn()
     }, autoHideMs)
   }
 }
 
-/** 其他模块（如出图弹窗「发给 Agent」）复用同一条顶部提示条。 */
+/** 其他模块（如出图弹窗「发给 Agent」、图层面板「保存」）复用同一条顶部提示条。 */
 export function showFileEntryToast(kind: FileEntryToast['kind'], text: string, autoHideMs = 0): void {
   setEntryToast({ kind, text }, autoHideMs)
 }
@@ -124,12 +168,13 @@ export function showFileEntryToast(kind: FileEntryToast['kind'], text: string, a
 export function useFileEntryToast(): FileEntryToast | null {
   return useSyncExternalStore(
     (fn) => {
-      toastListeners.add(fn)
+      const store = getSharedFileEntryStore()
+      store.toastListeners.add(fn)
       return () => {
-        toastListeners.delete(fn)
+        store.toastListeners.delete(fn)
       }
     },
-    () => toastState,
+    () => getSharedFileEntryStore().toastState,
   )
 }
 
@@ -154,7 +199,16 @@ export async function importBrowserFileToGis(
   explicitMode?: ProjectImportMode,
 ): Promise<void> {
   let mode: ProjectImportMode | undefined = explicitMode
-  if (isRgisProjectFile(name) && !mode) {
+  let isProject = isRgisProjectFile(name)
+  if (!isProject && /\.zip$/i.test(name)) {
+    try {
+      const ab = await file.arrayBuffer()
+      isProject = isRgisZipBytes(new Uint8Array(ab))
+    } catch {
+      isProject = false
+    }
+  }
+  if (isProject && !mode) {
     webgisModeStore.setMode(sessionId, 'gis')
     const chosen = await requestProjectImportMode(name)
     if (!chosen) return
@@ -179,11 +233,66 @@ export async function importBrowserFileToGis(
   }
 }
 
+/** 按对话内 HTML 引用在地图分屏 iframe 面板中打开。 */
+export async function openConversationHtmlInPane(
+  ref: ConversationFileRef,
+  sessionId: string | undefined = getSharedFileEntryStore().activeCurrentSessionId,
+  clientCwd: string | undefined = getSharedFileEntryStore().activeCurrentCwd,
+): Promise<void> {
+  webgisModeStore.setMode(sessionId, 'gis')
+  const display = ref.name || ref.path?.split(/[\\/]/).pop() || 'HTML'
+  setEntryToast({ kind: 'loading', text: `正在地图分屏打开：${display}…` })
+  try {
+    const candidatePath = ref.path || (!ref.url ? ref.name : undefined)
+    if (candidatePath) {
+      const res = await fetch(sessionUrl(sessionId, '/webgis/html-pane/open'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          path: candidatePath,
+          title: display,
+          ...(clientCwd ? { clientCwd } : {}),
+        }),
+      })
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        message?: string
+        pane?: ServerHtmlPaneEntry
+        panes?: ServerHtmlPaneEntry[]
+        htmlPanesSeq?: number
+      }
+      if (res.ok && body.ok !== false && Array.isArray(body.panes)) {
+        iframePanesStore.syncFromServer(body.panes, body.htmlPanesSeq ?? Date.now(), body.pane?.id ?? null)
+        setEntryToast({ kind: 'ok', text: body.message ?? `已在地图分屏打开：${display}` }, 4000)
+        return
+      }
+      if (!ref.url) {
+        throw new Error(body.message ?? `HTTP ${res.status}`)
+      }
+    }
+    if (ref.url) {
+      const dl = await fetch(ref.url, { credentials: 'same-origin' })
+      if (!dl.ok) throw new Error(`拉取 HTML 失败（HTTP ${dl.status}）`)
+      const htmlText = await dl.text()
+      iframePanesStore.addLocalPane(display, htmlText)
+      setEntryToast({ kind: 'ok', text: `已在地图分屏打开：${display}` }, 4000)
+      return
+    }
+    throw new Error('缺少 HTML 文件路径或地址')
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    setEntryToast({ kind: 'fail', text: `打开分屏失败：${msg}` }, 6500)
+  }
+}
+
 /** 按对话内引用（宿主机路径或网关下载 URL）切入 GIS 模式并上图。 */
 export async function openConversationFileInGis(
   ref: ConversationFileRef,
-  sessionId: string | undefined = activeCurrentSessionId,
+  sessionId: string | undefined = getSharedFileEntryStore().activeCurrentSessionId,
 ): Promise<void> {
+  if (isHtmlFile(ref.path || ref.url || ref.name)) {
+    return openConversationHtmlInPane(ref, sessionId)
+  }
   // 1) 立即将当前会话切到左侧 GIS 地图模式
   webgisModeStore.setMode(sessionId, 'gis')
   const display = ref.name || ref.path?.split(/[\\/]/).pop() || '数据文件'
@@ -267,7 +376,11 @@ export async function handleGisDropTransfer(
     try {
       const parsed = JSON.parse(DuckMapRaw) as ConversationFileRef
       if (parsed && (parsed.path || parsed.url || parsed.name)) {
-        await openConversationFileInGis(parsed, sessionId)
+        if (isHtmlFile(parsed.path || parsed.url || parsed.name)) {
+          await openConversationHtmlInPane(parsed, sessionId)
+        } else {
+          await openConversationFileInGis(parsed, sessionId)
+        }
         return true
       }
     } catch {
@@ -281,7 +394,25 @@ export async function handleGisDropTransfer(
     for (const file of Array.from(dt.files)) {
       // Electron Desktop preload 可能在 File 对象上暴露宿主机真实路径 path
       const hostPath = (file as File & { path?: string }).path
-      if (hostPath && isGisSupportedFile(hostPath)) {
+      if (hostPath && isHtmlFile(hostPath)) {
+        await openConversationHtmlInPane({ name: file.name, path: hostPath }, sessionId)
+        handled = true
+      } else if (isHtmlFile(file.name)) {
+        try {
+          const mk = detectClientMediaKind(file.name)
+          if (mk === 'image' || mk === 'video') {
+            iframePanesStore.addLocalMediaPane(file.name, URL.createObjectURL(file), mk)
+          } else {
+            const htmlText = await file.text()
+            iframePanesStore.addLocalPane(file.name, htmlText)
+          }
+          setEntryToast({ kind: 'ok', text: `已在地图分屏打开：${file.name}` }, 4000)
+          handled = true
+        } catch (err) {
+          setEntryToast({ kind: 'fail', text: `读取文件失败：${err instanceof Error ? err.message : String(err)}` }, 5000)
+          handled = true
+        }
+      } else if (hostPath && isGisSupportedFile(hostPath)) {
         await openConversationFileInGis({ name: file.name, path: hostPath }, sessionId)
         handled = true
       } else if (isGisSupportedFile(file.name)) {
@@ -291,7 +422,7 @@ export async function handleGisDropTransfer(
     }
     if (handled) return true
     const firstName = dt.files[0]?.name ?? '文件'
-    setEntryToast({ kind: 'fail', text: `暂不支持该文件格式上图：${firstName}（支持 .xlsx/.csv/.geojson/.shp/.zip）` }, 5000)
+    setEntryToast({ kind: 'fail', text: `暂不支持该文件格式：${firstName}（支持 .xlsx/.csv/.geojson/.shp/.zip/.html）` }, 5000)
     return true
   }
 
@@ -299,6 +430,10 @@ export async function handleGisDropTransfer(
   const dlUrl = dt.getData('DownloadURL')
   if (dlUrl) {
     const m = /^[^:]+:([^:]+):(.+)$/.exec(dlUrl)
+    if (m && isHtmlFile(m[1])) {
+      await openConversationHtmlInPane({ name: m[1]!, url: m[2]! }, sessionId)
+      return true
+    }
     if (m && isGisSupportedFile(m[1])) {
       await openConversationFileInGis({ name: m[1]!, url: m[2]! }, sessionId)
       return true
@@ -306,12 +441,21 @@ export async function handleGisDropTransfer(
   }
 
   const uri = (dt.getData('text/uri-list') || dt.getData('text/plain') || '').trim()
+  if (uri && isHtmlFile(uri)) {
+    const name = uri.split(/[\\/]/).pop() ?? uri
+    if (/^https?:\/\//i.test(uri)) {
+      await openConversationHtmlInPane({ name, url: uri }, sessionId)
+    } else {
+      await openConversationHtmlInPane({ name, path: uri.replace(/^file:\/\//i, '') }, sessionId)
+    }
+    return true
+  }
   if (uri && isGisSupportedFile(uri)) {
     const name = uri.split(/[\\/]/).pop() ?? uri
     if (/^https?:\/\//i.test(uri)) {
       await openConversationFileInGis({ name, url: uri }, sessionId)
     } else {
-      await openConversationFileInGis({ name, path: uri }, sessionId)
+      await openConversationFileInGis({ name, path: uri.replace(/^file:\/\//i, '') }, sessionId)
     }
     return true
   }
@@ -319,11 +463,11 @@ export async function handleGisDropTransfer(
   return false
 }
 
-/** 从任意对象（DSH contextMenu targetValue）中提取可上图的路径或 URL。 */
+/** 从任意对象（DSH contextMenu targetValue）中提取可上图/分屏打开的路径或 URL。 */
 function extractFileRefFromTarget(val: unknown): ConversationFileRef | null {
   if (!val) return null
   if (typeof val === 'string') {
-    return isGisSupportedFile(val) ? { name: val.split(/[\\/]/).pop() ?? val, path: val } : null
+    return isGisOrHtmlFile(val) ? { name: val.split(/[\\/]/).pop() ?? val, path: val } : null
   }
   if (typeof val !== 'object') return null
   const rec = val as Record<string, unknown>
@@ -336,7 +480,7 @@ function extractFileRefFromTarget(val: unknown): ConversationFileRef | null {
   for (const c of candidates) {
     if (typeof c !== 'string' || !c.trim()) continue
     const s = c.trim()
-    if (!isGisSupportedFile(s)) continue
+    if (!isGisOrHtmlFile(s)) continue
     if (/^https?:\/\//i.test(s)) foundUrl = foundUrl ?? s
     else foundPath = foundPath ?? s
     foundName = foundName ?? (s.split(/[\\/]/).pop() ?? s)
@@ -375,7 +519,7 @@ function findGisFileElementInConversation(target: EventTarget | null): { el: HTM
       cur instanceof HTMLAnchorElement ? cur.getAttribute('href') : null,
     ]
     for (const a of attrs) {
-      if (a && isGisSupportedFile(a)) {
+      if (a && isGisOrHtmlFile(a)) {
         const isHttp = /^https?:\/\//i.test(a)
         return {
           el: cur,
@@ -386,12 +530,12 @@ function findGisFileElementInConversation(target: EventTarget | null): { el: HTM
         }
       }
     }
-    // 识别对话工具行里的内联文件名节点（如截图中虚线下划线的 `xxx.xlsx`）
+    // 识别对话工具行里的内联文件名节点（如截图中虚线下划线的 `xxx.xlsx` / `xxx.html`）
     const txt = (cur.textContent ?? '').trim()
-    if (txt.length > 0 && txt.length <= 180 && !txt.includes('\n') && isGisSupportedFile(txt)) {
+    if (txt.length > 0 && txt.length <= 180 && !txt.includes('\n') && isGisOrHtmlFile(txt)) {
       // 去除前缀如「渲染文档 · 」或 `@`
       const cleaned = txt.replace(/^.*·\s*/, '').replace(/^@/, '').trim()
-      if (isGisSupportedFile(cleaned)) {
+      if (isGisOrHtmlFile(cleaned)) {
         return {
           el: cur,
           ref: {
@@ -409,12 +553,13 @@ function findGisFileElementInConversation(target: EventTarget | null): { el: HTM
  * 安装对话内文件「右键用 GIS 窗口打开」与「拖拽至左侧地图」全链路集成。
  */
 export function installConversationFileEntry(ctx: Context): void {
-  const getLabel = (): string => {
+  const getLabel = (isHtml = false): string => {
     try {
       const lang = document.documentElement.lang?.toLowerCase() ?? 'zh'
+      if (isHtml) return lang.startsWith('en') ? 'Open in Map Pane' : '在地图分屏打开'
       return lang.startsWith('en') ? 'Open in GIS Window' : '用 GIS 窗口打开'
     } catch {
-      return '用 GIS 窗口打开'
+      return isHtml ? '在地图分屏打开' : '用 GIS 窗口打开'
     }
   }
 
@@ -444,11 +589,13 @@ export function installConversationFileEntry(ctx: Context): void {
           resolve: (targetValue: unknown) => {
             const ref = extractFileRefFromTarget(targetValue)
             if (!ref) return null
+            const html = isHtmlFile(ref.path || ref.url || ref.name)
             return {
-              id: 'dsh-duckmap:open-in-gis',
-              label: getLabel(),
+              id: html ? 'dsh-duckmap:open-in-map-pane' : 'dsh-duckmap:open-in-gis',
+              label: getLabel(html),
               run: () => {
-                void openConversationFileInGis(ref)
+                if (html) void openConversationHtmlInPane(ref)
+                else void openConversationFileInGis(ref)
               },
             }
           },
@@ -527,7 +674,8 @@ export function installConversationFileEntry(ctx: Context): void {
       const items = Array.from(menuEl.querySelectorAll<HTMLElement>('[role="menuitem"], button'))
       if (items.length === 0) return
       // 若层 1 已成功注入同名菜单项，则无需重复插入
-      const label = getLabel()
+      const html = isHtmlFile(ref.path || ref.url || ref.name)
+      const label = getLabel(html)
       if (items.some((it) => (it.textContent ?? '').includes(label))) return
 
       // 优先插在「在浮窗中打开 / Open in floating panel」或「在侧边栏打开」之后，视觉与原生菜单完全融为一体

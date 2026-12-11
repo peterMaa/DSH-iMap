@@ -8,6 +8,7 @@
  */
 import type { Feature, FeatureCollection } from 'geojson'
 import { minMax } from './geo-stats.js'
+import { getContinuousRamp, sampleContinuousRamp } from './map-style-presets.js'
 
 /** 分箱方法。 */
 export type ClassifyMethod =
@@ -32,13 +33,19 @@ export const METHOD_LABEL: Record<ClassifyMethod, string> = {
 
 /** 色带目录：顺序型（数值）与定性型（分类）分开，避免用彩虹色画有序数据。 */
 export const RAMPS: Record<string, string[]> = {
-  // 顺序型（数值用）
+  // 顺序型（数值用，含 8 套连续色带）
   blues: ['#eff3ff', '#bdd7e7', '#6baed6', '#3182bd', '#08519c'],
   greens: ['#edf8e9', '#bae4b3', '#74c476', '#31a354', '#006d2c'],
   oranges: ['#feedde', '#fdbe85', '#fd8d3c', '#e6550d', '#a63603'],
   reds: ['#fee5d9', '#fcae91', '#fb6a4a', '#de2d26', '#a50f15'],
   purples: ['#f2f0f7', '#cbc9e2', '#9e9ac8', '#756bb1', '#54278f'],
   viridis: ['#440154', '#3b528b', '#21918c', '#5ec962', '#fde725'],
+  ylorrd: ['#fef0d9', '#fdcc8a', '#fc8d59', '#e34a33', '#b30000', '#7f0000'],
+  gnbu: ['#e0f3db', '#a8ddb5', '#7bccc4', '#4eb3d3', '#2b8cbe', '#084081'],
+  ylgn: ['#f7fcb9', '#d9f0a3', '#addd8e', '#78c679', '#31a354', '#006837'],
+  bluered: ['#313695', '#4575b4', '#74add1', '#fee090', '#f46d43', '#d73027'],
+  greys: ['#f7f7f7', '#d9d9d9', '#bdbdbd', '#969696', '#636363', '#252525'],
+  turbo: ['#30123b', '#466be3', '#28bbec', '#32f298', '#a4fc3c', '#fb8022', '#7a0403'],
   // 分歧型（有中心意义的数值用，如增减、偏离均值）
   spectral: ['#d7191c', '#fdae61', '#ffffbf', '#abdda4', '#2b83ba'],
   // 定性型（分类用）
@@ -65,10 +72,14 @@ export const MAX_CATEGORIES = 50
 /** 全部上色的硬上限（防止给一个 10 万取值的 id 列硬出一条巨型 match 表达式）。 */
 export const MAX_CATEGORIES_HARD = 500
 
-/** 按目标类别数从色带采样（色带不够长时循环取，够长时均匀抽）。 */
-export function rampColors(ramp: string, n: number): string[] {
-  const base = RAMPS[ramp] ?? RAMPS[DEFAULT_RAMP]!
+/** 按目标类别数从色带采样（支持 reversed 反转色带；8 套连续色带走平滑 RGB 插值）。 */
+export function rampColors(ramp: string, n: number, reversed = false): string[] {
   if (n <= 0) return []
+  if (getContinuousRamp(ramp)) {
+    return sampleContinuousRamp(ramp, n, reversed)
+  }
+  const raw = RAMPS[ramp] ?? RAMPS[DEFAULT_RAMP]!
+  const base = reversed ? [...raw].reverse() : raw
   if (n === 1) return [base[Math.floor(base.length / 2)]!]
   const out: string[] = []
   for (let i = 0; i < n; i++) {
@@ -210,6 +221,12 @@ export interface ThematicSpec {
   /** 分箱所依据的样本量（Jenks 大图层会抽样）；= 有效值总数时不出现。 */
   sampledFrom?: number
   ramp: string
+  /** 是否反转色带。 */
+  reversed?: boolean
+  /** 数值字段最小值（用于展示首级闭合区间，如 `2 – 2.56`）。 */
+  min?: number
+  /** 数值字段最大值（用于展示末级闭合区间，如 `3.33 – 3.75`）。 */
+  max?: number
 }
 
 export interface ThematicResult {
@@ -231,6 +248,8 @@ export interface ThematicOptions {
   method: ClassifyMethod
   classes?: number
   ramp?: string
+  /** 是否反转色带。 */
+  reversed?: boolean
   /** 直接指定颜色（覆盖 ramp）。 */
   colors?: string[]
   /** method='manual' 时的升序区间断点（长度 = 级数-1）。 */
@@ -350,10 +369,11 @@ export function buildThematic(fc: FeatureCollection, opts: ThematicOptions): The
     }
     const levels = breaks.length + 1
     const ramp = opts.ramp ?? DEFAULT_RAMP
-    const colors = opts.colors ?? rampColors(ramp, levels)
+    const colors = opts.colors ?? rampColors(ramp, levels, opts.reversed === true)
     if (colors.length < levels) {
       return { ok: false, message: `给了 ${colors.length} 个颜色但分了 ${levels} 级，颜色数不足` }
     }
+    const { min, max } = minMax(xs)
     const counts = new Array<number>(levels).fill(0)
     for (const x of xs) {
       let idx = breaks.findIndex((b) => x <= b)
@@ -368,6 +388,9 @@ export function buildThematic(fc: FeatureCollection, opts: ThematicOptions): The
     const spec: ThematicSpec = {
       field, method, breaks, colors: colors.slice(0, levels), missing,
       ramp: opts.colors ? 'custom' : ramp,
+      ...(opts.reversed ? { reversed: true } : {}),
+      min,
+      max,
     }
     return { ok: true, spec, counts, labels }
   }
@@ -391,7 +414,7 @@ export function buildThematic(fc: FeatureCollection, opts: ThematicOptions): The
   }
   const levels = breaks.length + 1
   const ramp = opts.ramp ?? DEFAULT_RAMP
-  const colors = opts.colors ?? rampColors(ramp, levels)
+  const colors = opts.colors ?? rampColors(ramp, levels, opts.reversed === true)
   if (colors.length < levels) {
     return { ok: false, message: `给了 ${colors.length} 个颜色但分了 ${levels} 级，颜色数不足` }
   }
@@ -411,6 +434,9 @@ export function buildThematic(fc: FeatureCollection, opts: ThematicOptions): The
     field, method, breaks, colors: colors.slice(0, levels), missing,
     ...(sampled ? { sampledFrom: xs.length } : {}),
     ramp: opts.colors ? 'custom' : ramp,
+    ...(opts.reversed ? { reversed: true } : {}),
+    min,
+    max,
   }
   return { ok: true, spec, counts, labels }
 }

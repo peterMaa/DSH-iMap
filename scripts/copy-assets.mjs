@@ -1,6 +1,6 @@
 // 构建后把 maplibre 的 CSS 与 worker 脚本复制到 assets/，由 host 白名单路由提供。
 // 避免在 client bundle 里打包 CSS/worker 的复杂问题。
-import { copyFileSync, mkdirSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
@@ -33,4 +33,26 @@ try {
   console.log('copied earcut-worker.min.js')
 } catch (err) {
   console.warn('earcut worker 未找到（@geoarrow/geoarrow-js 缺失），面图层 earcut 走主线程兜底')
+}
+
+// Draco WASM 解码器（自托管给 Tile3DLayer，避免运行时访问外网 unpkg/gstatic CDN）
+try {
+  let dracoDir = ''
+  try {
+    dracoDir = resolve(dirname(require.resolve('@loaders.gl/draco')), 'libs')
+  } catch {
+    dracoDir = join(root, 'node_modules', '@loaders.gl', 'draco', 'dist', 'libs')
+  }
+  if (!existsSync(join(dracoDir, 'draco_decoder.wasm'))) {
+    dracoDir = join(root, 'node_modules', '@loaders.gl', 'draco', 'dist', 'libs')
+  }
+  for (const name of ['draco_decoder.wasm', 'draco_wasm_wrapper.js']) {
+    const src = join(dracoDir, name)
+    const out = join(root, 'assets', name)
+    mkdirSync(dirname(out), { recursive: true })
+    copyFileSync(src, out)
+    console.log(`copied ${name} -> ${out}`)
+  }
+} catch (err) {
+  console.warn('Draco 解码器未找到（@loaders.gl/draco 缺失），压缩 3D Tiles 解码将受限')
 }

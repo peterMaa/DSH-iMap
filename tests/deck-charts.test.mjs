@@ -3,6 +3,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   makeDeckChartLayers,
+  prepareTripsDataset,
+  formatTripsTimestamp,
   tripsProgress,
   wallHeightFor,
   radialRadiusFor,
@@ -36,7 +38,7 @@ test('makeDeckChartLayers 按 mode 分发四种出图', () => {
   const wall = makeDeckChartLayers(SPEC('wall', fc([poly([[110, 30], [120, 30], [120, 40], [110, 40], [110, 30]])])))
   const radial = makeDeckChartLayers(SPEC('radial', fc([pt(116, 39)])))
   assert.equal(arc[0].constructor.name, 'ArcLayer')
-  assert.equal(trips[0].constructor.name, 'PathLayer')
+  assert.equal(trips[0].constructor.name, 'TripsLayer')
   assert.equal(wall[0].constructor.name, 'PolygonLayer')
   assert.equal(radial[0].constructor.name, 'ScatterplotLayer')
 })
@@ -87,44 +89,48 @@ test('弧线图：缺省无大圆、无流量映射（常量宽度/颜色，旧�
   assert.deepEqual(l.props.getTargetColor, [249, 115, 22, 110])
 })
 
-test('轨迹图：全路径静态线（PathLayer 输出完整 polyline）+ 时间合成', () => {
+test('轨迹图：原生 TripsLayer 渐变拖尾 + 时间戳归一化（防 float32 精度抖动）', () => {
   const geo = fc([line([[110, 30], [115, 35], [120, 40]])])
   const layers = makeDeckChartLayers(SPEC('trips', geo), 0.5)
-  assert.equal(layers.length, 3)
-  const [path] = layers
-  assert.equal(path.constructor.name, 'PathLayer')
-  assert.equal(path.props.data.length, 1)
-  const d = path.props.data[0]
+  assert.equal(layers.length, 1)
+  const [trips] = layers
+  assert.equal(trips.constructor.name, 'TripsLayer')
+  assert.equal(trips.props.data.length, 1)
+  assert.equal(trips.props.fadeTrail, true)
+  const d = trips.props.data[0]
   assert.deepEqual(d.path, [[110, 30, 0], [115, 35, 0], [120, 40, 0]])
   assert.deepEqual(d.timestamps, [0, 1, 2]) // 缺时间属性按顶点索引合成
-  assert.deepEqual(acc(path.props, 'getPath', d), [[110, 30, 0], [115, 35, 0], [120, 40, 0]])
-  assert.deepEqual(acc(path.props, 'getColor', d), [249, 115, 22, 200])
-  // 有 timestamps 属性 → 直接使用；头点按 loopLength 缩放插值（progress 0.5 → currentTime=100 → 起点）
-  const geo2 = fc([line([[110, 30], [120, 40]], { timestamps: [100, 200] })])
-  const [l2] = makeDeckChartLayers(SPEC('trips', geo2), 0.5)
-  const d2 = l2.props.data[0]
-  assert.deepEqual(d2.timestamps, [100, 200])
-  const core = makeDeckChartLayers(SPEC('trips', geo2), 0.5)[2]
-  assert.deepEqual(acc(core.props, 'getPosition', core.props.data[0]), [110, 30])
+  assert.equal(trips.props.currentTime, 1) // loopLength=2, progress=0.5 → currentTime=1
+  assert.deepEqual(acc(trips.props, 'getPath', d), [[110, 30, 0], [115, 35, 0], [120, 40, 0]])
+  assert.deepEqual(acc(trips.props, 'getTimestamps', d), [0, 1, 2])
+  assert.deepEqual(acc(trips.props, 'getColor', d), [249, 115, 22])
+
+  // 有大数值 timestamps（如 Unix 秒级 1700000100）→ 归一化为从 0 开始，避免 float32 抖动
+  const geo2 = fc([line([[110, 30], [120, 40]], { timestamps: [1_700_000_100, 1_700_000_200], vendor: 1 })])
+  const prep = prepareTripsDataset(geo2, '#f97316')
+  assert.equal(prep.tMin, 1_700_000_100)
+  assert.equal(prep.tMax, 1_700_000_200)
+  assert.equal(prep.loopLength, 100)
+  assert.equal(prep.timeKind, 'unix-s')
+  assert.deepEqual(prep.trips[0].timestamps, [0, 100])
+  assert.deepEqual(prep.trips[0].color, [23, 184, 190]) // vendor=1 官方青色
+  const [l2] = makeDeckChartLayers(SPEC('trips', geo2), 0.5, { prepared: prep })
+  assert.equal(l2.props.currentTime, 50)
+  assert.equal(formatTripsTimestamp(prep, 0.5).length > 0, true)
 })
 
-test('轨迹图：白色高亮头点沿静态路径从起点插值到终点', () => {
+test('轨迹图：可选叠加半透明全路径静态底线（showBasePath / params.basePath）', () => {
   const geo = fc([line([[110, 30], [115, 35], [120, 40]])])
-  const layers = makeDeckChartLayers(SPEC('trips', geo), 0.5) // progress 0.5 → currentTime=1 → 中间顶点
-  assert.equal(layers.length, 3)
-  assert.equal(layers[0].constructor.name, 'PathLayer')
-  assert.equal(layers[1].constructor.name, 'ScatterplotLayer')
-  const core = layers[2]
-  assert.equal(core.props.radiusUnits, 'pixels')
-  const d = core.props.data[0]
-  assert.deepEqual(acc(core.props, 'getPosition', d), [115, 35])
-  assert.deepEqual(acc(core.props, 'getFillColor', d), [255, 255, 255, 255])
-  // progress 0 → 起点
-  const start = makeDeckChartLayers(SPEC('trips', geo), 0)[2]
-  assert.deepEqual(acc(start.props, 'getPosition', start.props.data[0]), [110, 30])
-  // progress 1 → 终点
-  const end = makeDeckChartLayers(SPEC('trips', geo), 1)[2]
-  assert.deepEqual(acc(end.props, 'getPosition', end.props.data[0]), [120, 40])
+  const withOption = makeDeckChartLayers(SPEC('trips', geo), 0.5, { showBasePath: true })
+  assert.equal(withOption.length, 2)
+  assert.equal(withOption[0].constructor.name, 'PathLayer')
+  assert.equal(withOption[1].constructor.name, 'TripsLayer')
+  assert.equal(acc(withOption[0].props, 'getColor', withOption[0].props.data[0])[3], 58)
+
+  const withParam = makeDeckChartLayers(SPEC('trips', geo, { params: { basePath: 1 } }), 0.25)
+  assert.equal(withParam.length, 2)
+  assert.equal(withParam[0].constructor.name, 'PathLayer')
+  assert.equal(withParam[1].constructor.name, 'TripsLayer')
 })
 
 test('围墙图：面要素拉伸成 3D（getPolygon 吃 rings），高度按 bbox 或 params 覆盖', () => {

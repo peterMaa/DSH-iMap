@@ -1,5 +1,6 @@
 /**
- * 点选高亮的 **deck.gl 侧**实现，视觉与 maplibre 侧 `map-highlight.ts` 的 gis-sel 对齐：
+ * 选中高亮的 **deck.gl 侧**实现（支持单几何、多几何混合与 FeatureCollection），
+ * 视觉与 maplibre 侧 `map-highlight.ts` 的 gis-sel 对齐：
  * 面 = 蓝色半透明填充 + 深蓝粗框线；线 = 深蓝粗线；点 = 蓝色圆点（无顶点小圆点）。
  *
  * 为什么 deck 也要单独有一份：
@@ -7,7 +8,11 @@
  * group 自定义层里（deck.gl 的 `resolveLayerGroups` 在 group 不存在时会 `map.addLayer` 补一个，
  * 补出来的 group 直接落在栈顶），一旦它压在 gis-sel 之上，maplibre 侧怎么置顶都盖不回来 ——
  * 表现就是「高亮面被原图层盖住」。
- * 因此：点中的要素由哪个渲染器画，就交给哪个渲染器高亮（maplibre 命中 → gis-sel；deck 命中 → 本模块）。
+ * 因此：由 deck 渲染器画的图层命中后由本模块叠放在最顶。
+ *
+ * 混合几何分族独立图层 ID：
+ * 按几何族拆为 `gis-sel-polygon`、`gis-sel-line`、`gis-sel-point` 三个独立 Deck 图层 ID，
+ * 杜绝同时选中点/线/面时因共享同一图层 ID 导致 deck.gl 覆盖或报错。
  */
 import { PathLayer, PolygonLayer, ScatterplotLayer } from '@deck.gl/layers'
 import type { Layer } from '@deck.gl/core'
@@ -20,19 +25,176 @@ const DOT: [number, number, number, number] = [37, 99, 235, 217]
 const LINE_WIDTH = 3.5
 const DOT_RADIUS = 7
 
-type Geom = { type?: string; coordinates?: unknown }
+type Pos = [number, number]
+type Ring = Pos[]
+type PolyCoords = Ring[]
 
-/** 单个要素几何 → deck 高亮层（null / 未知几何 / 非法坐标返回空数组，调用方据此跳过）。 */
-export function makeSelectionLayers(geometry: unknown): Layer[] {
-  if (!geometry || typeof geometry !== 'object') return []
-  const { type, coordinates } = geometry as Geom
-  const common = { id: 'gis-sel', pickable: false, visible: true }
-  if (type === 'Point' || type === 'MultiPoint') {
-    const positions = type === 'Point' ? [coordinates] : coordinates
-    if (!Array.isArray(positions) || positions.length === 0) return []
-    return [new ScatterplotLayer({
-      ...common,
-      data: positions as Array<[number, number]>,
+interface SelectionBuckets {
+  points: Pos[]
+  paths: Pos[][]
+  polygons: PolyCoords[]
+}
+
+function isPos(p: unknown): p is Pos {
+  return Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1])
+}
+
+function toPos(p: unknown): Pos | null {
+  if (!isPos(p)) return null
+  return [Number(p[0]), Number(p[1])]
+}
+
+function toLine(raw: unknown): Pos[] | null {
+  if (!Array.isArray(raw) || raw.length < 2) return null
+  const pts: Pos[] = []
+  for (const item of raw) {
+    const pt = toPos(item)
+    if (!pt) return null
+    pts.push(pt)
+  }
+  return pts.length >= 2 ? pts : null
+}
+
+function toPolygon(raw: unknown): PolyCoords | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null
+  const rings: Ring[] = []
+  for (const ringRaw of raw) {
+    if (!Array.isArray(ringRaw) || ringRaw.length < 3) continue
+    const ring: Ring = []
+    let ok = true
+    for (const item of ringRaw) {
+      const pt = toPos(item)
+      if (!pt) { ok = false; break }
+      ring.push(pt)
+    }
+    if (ok && ring.length >= 3) rings.push(ring)
+  }
+  return rings.length > 0 ? rings : null
+}
+
+/** 递归收集 Geometry / Feature / FeatureCollection / 数组 到点、线、面三个独立桶。 */
+function collectIntoBuckets(input: unknown, buckets: SelectionBuckets): void {
+  if (!input) return
+  if (Array.isArray(input)) {
+    for (const item of input) collectIntoBuckets(item, buckets)
+    return
+  }
+  if (typeof input !== 'object') return
+  const obj = input as {
+    type?: unknown
+    features?: unknown[]
+    geometry?: unknown
+    geometries?: unknown[]
+    coordinates?: unknown
+  }
+  switch (obj.type) {
+    case 'FeatureCollection':
+      if (Array.isArray(obj.features)) {
+        for (const f of obj.features) collectIntoBuckets(f, buckets)
+      }
+      return
+    case 'Feature':
+      collectIntoBuckets(obj.geometry, buckets)
+      return
+    case 'GeometryCollection':
+      if (Array.isArray(obj.geometries)) {
+        for (const g of obj.geometries) collectIntoBuckets(g, buckets)
+      }
+      return
+    case 'Point': {
+      const pt = toPos(obj.coordinates)
+      if (pt) buckets.points.push(pt)
+      return
+    }
+    case 'MultiPoint': {
+      if (Array.isArray(obj.coordinates)) {
+        for (const item of obj.coordinates) {
+          const pt = toPos(item)
+          if (pt) buckets.points.push(pt)
+        }
+      }
+      return
+    }
+    case 'LineString': {
+      const line = toLine(obj.coordinates)
+      if (line) buckets.paths.push(line)
+      return
+    }
+    case 'MultiLineString': {
+      if (Array.isArray(obj.coordinates)) {
+        for (const item of obj.coordinates) {
+          const line = toLine(item)
+          if (line) buckets.paths.push(line)
+        }
+      }
+      return
+    }
+    case 'Polygon': {
+      const poly = toPolygon(obj.coordinates)
+      if (poly) buckets.polygons.push(poly)
+      return
+    }
+    case 'MultiPolygon': {
+      if (Array.isArray(obj.coordinates)) {
+        for (const item of obj.coordinates) {
+          const poly = toPolygon(item)
+          if (poly) buckets.polygons.push(poly)
+        }
+      }
+      return
+    }
+    default:
+      return
+  }
+}
+
+/**
+ * 单个或多个要素几何 / FeatureCollection → deck 高亮层集合（面 → 线 → 点，自下而上叠加）。
+ * null / 空集合 / 未知几何 / 非法坐标返回空数组。
+ */
+export function makeSelectionLayers(input: unknown): Layer[] {
+  if (!input) return []
+  const buckets: SelectionBuckets = { points: [], paths: [], polygons: [] }
+  collectIntoBuckets(input, buckets)
+  const layers: Layer[] = []
+
+  if (buckets.polygons.length > 0) {
+    layers.push(new PolygonLayer({
+      id: 'gis-sel-polygon',
+      pickable: false,
+      visible: true,
+      data: buckets.polygons,
+      getPolygon: (p) => p,
+      filled: true,
+      stroked: true,
+      getFillColor: FILL,
+      getLineColor: LINE,
+      getLineWidth: LINE_WIDTH,
+      lineWidthUnits: 'pixels',
+      lineWidthMinPixels: LINE_WIDTH,
+    }))
+  }
+
+  if (buckets.paths.length > 0) {
+    layers.push(new PathLayer({
+      id: 'gis-sel-line',
+      pickable: false,
+      visible: true,
+      data: buckets.paths,
+      getPath: (p) => p,
+      getColor: LINE,
+      getWidth: LINE_WIDTH,
+      widthUnits: 'pixels',
+      widthMinPixels: LINE_WIDTH,
+    }))
+  }
+
+  if (buckets.points.length > 0) {
+    layers.push(new ScatterplotLayer({
+      id: 'gis-sel-point',
+      pickable: false,
+      visible: true,
+      data: buckets.points,
       getPosition: (p) => p,
       getFillColor: DOT,
       getLineColor: LINE,
@@ -43,57 +205,8 @@ export function makeSelectionLayers(geometry: unknown): Layer[] {
       radiusUnits: 'pixels',
       // 与 maplibre circle 层同语义：半径按像素，最小 7px（缩小时也看得见）
       radiusMinPixels: DOT_RADIUS,
-    })]
+    }))
   }
-  if (type === 'LineString') {
-    if (!Array.isArray(coordinates) || coordinates.length < 2) return []
-    return [new PathLayer({
-      ...common,
-      data: [coordinates] as Array<Array<[number, number]>>,
-      getPath: (p) => p,
-      getColor: LINE,
-      getWidth: LINE_WIDTH,
-      widthUnits: 'pixels',
-      widthMinPixels: LINE_WIDTH,
-    })]
-  }
-  if (type === 'MultiLineString') {
-    if (!Array.isArray(coordinates) || coordinates.length === 0) return []
-    return [new PathLayer({
-      ...common,
-      data: coordinates as Array<Array<[number, number]>>,
-      getPath: (p) => p,
-      getColor: LINE,
-      getWidth: LINE_WIDTH,
-      widthUnits: 'pixels',
-      widthMinPixels: LINE_WIDTH,
-    })]
-  }
-  if (type === 'Polygon') {
-    if (!Array.isArray(coordinates) || coordinates.length === 0) return []
-    return [makePolygonLayer([coordinates as Array<Array<[number, number]>>])]
-  }
-  if (type === 'MultiPolygon') {
-    if (!Array.isArray(coordinates) || coordinates.length === 0) return []
-    return [makePolygonLayer(coordinates as Array<Array<Array<[number, number]>>>)]
-  }
-  return []
-}
 
-/** 面高亮：蓝色半透明填充 + 深蓝粗框线（data 为「多边形数组」，即 Polygon 的 coordinates 直接当一项）。 */
-function makePolygonLayer(data: Array<Array<Array<[number, number]>>>): Layer {
-  return new PolygonLayer({
-    id: 'gis-sel',
-    pickable: false,
-    visible: true,
-    data,
-    getPolygon: (p) => p,
-    filled: true,
-    stroked: true,
-    getFillColor: FILL,
-    getLineColor: LINE,
-    getLineWidth: LINE_WIDTH,
-    lineWidthUnits: 'pixels',
-    lineWidthMinPixels: LINE_WIDTH,
-  })
+  return layers
 }

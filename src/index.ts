@@ -22,6 +22,12 @@ import type { VisionConfig, VisionAnalysisResult } from './vision-chain.js'
 import { analyzeScreenshotChain } from './vision-chain.js'
 import { AMAP_KEY_REF, type AmapConfig, type AmapStored } from './amap-config.js'
 import { TIANDITU_KEY_REF, type TiandituConfig, type TiandituStored } from './tianditu-config.js'
+import {
+  CESIUM_ION_TOKEN_REF,
+  GOOGLE_3DTILES_KEY_REF,
+  type Tile3DConfig,
+  type Tile3DStored,
+} from './tile3d-config.js'
 import { makeResultLayer, summarize } from './geo-processing.js'
 import { registerGeoTools } from './geo-tools.js'
 import { GeoJobRunner } from './geo-jobs.js'
@@ -46,7 +52,7 @@ import { awaitBasemapExtraction, awaitCurrentViewCapture, awaitExportCompletion,
 export { awaitCurrentViewCapture, awaitExportCompletion } from './wait-utils.js'
 import { arrowCacheClearSession, dropLayerResources } from './arrow-cache.js'
 export { dropLayerResources } from './arrow-cache.js'
-import { headerString, isTrustedLocalRequest, jsonError, notFound } from './http-utils.js'
+import { headerString, isLoopbackHost, isTrustedLocalRequest, jsonError, notFound } from './http-utils.js'
 import {
   digestLine, layerDigest, modelSupportsImage, rememberScreenshot, screenshotMeta,
   type LayerDigest, type ScreenshotMeta,
@@ -57,7 +63,14 @@ export { wgs84ToGcj02, gcj02ToWgs84, bd09ToWgs84, transformGeoJsonCoords } from 
 export { matchChinaAdmin, adminToPointGeometry, adminToPolygonGeometry } from './china-admin.js'
 export { parseXlsxBuffer, buildXlsxBuffer } from './xlsx-parse.js'
 export { resolveRowsToGeoFeatures, parseAmapDistrictPolyline } from './amap-geocode.js'
-export { isRgisFileName, parseRgisProject, serializeRgisProject, shouldExportAsRgisPkg } from './rgis-project.js'
+export { isRgisFileName, isRgisZipBuffer, parseRgisProject, saveRgisProjectToWorkspace, serializeRgisProject, shouldExportAsRgisPkg } from './rgis-project.js'
+export {
+  MAP_STYLE_PRESETS, DEFAULT_STYLE_PRESET_ID,
+  CONTINUOUS_COLOR_RAMPS, DEFAULT_CONTINUOUS_RAMP_ID, sampleContinuousRamp,
+  defaultVisualStyle, applyPresetToStyle, sanitizeVisualStyle,
+  detectLabelFieldsFromProps, detectNumericFieldsFromProps, pickDefaultLabelField,
+  defaultChartSymbol, sanitizeChartSymbol,
+} from './map-style-presets.js'
 import { registerRgisProjectTools } from './rgis-tools.js'
 import type { RouteApi, RouteDef } from './route-shared.js'
 import { route } from './route-shared.js'
@@ -66,19 +79,58 @@ import {
   handleArrow, handleArrowAttr, handleArrowRid, handleDataset, handleGisResult,
   handleLayerAttrs, handleLayerRender, handleLayerRow, handlePluginConfig, handleState, handleStatus,
 } from './routes-state.js'
-import { handleExport, handleImport, handleLayerAction, handleLoadLocal, handleProjectExport } from './routes-layers.js'
+import { handleExport, handleExportLayer, handleImport, handleLayerAction, handleLayerMeta, handleLoadLocal, handleProjectExport, handleProjectSave } from './routes-layers.js'
 import { handleAttachment, handleExportImage } from './routes-export.js'
 import { handleBasemapExtract } from './routes-basemap.js'
+import {
+  handleBasemapSync, handleExportSelectedFeatures, handleLayerFields,
+  handleSelectAttr, handleSelectClear, handleSelectSpatial,
+} from './routes-selection.js'
 import {
   handleAmapConfigGet, handleAmapConfigPost,
   handlePostgisAction, handlePostgisConfigGet, handlePostgisConfigPost,
   handleTiandituConfigGet, handleTiandituConfigPost,
+  handleTile3DConfigGet, handleTile3DConfigPost,
   handleVisionConfigGet, handleVisionConfigPost,
 } from './routes-config.js'
+import {
+  handleHtmlPaneAsset, handleHtmlPaneClose, handleHtmlPaneOpen,
+  registerHtmlPaneTools, revokeHtmlPaneTokensForSession,
+} from './html-panes.js'
+import {
+  handleTile3DAdd, handleTile3DAsset, registerTile3DTools,
+  revokeTile3dTokenForLayer, revokeTile3dTokensForSession,
+} from './tile3d.js'
 import {
   handleEvents, handleServicesGet, handleServicesPost, handleServicesRemove,
   handleServicesVisibility, handleStaticAsset,
 } from './routes-misc.js'
+import {
+  handleBasemapSchemesActivate,
+  handleBasemapSchemesGet,
+  handleBasemapSchemesPost,
+  handleBasemapSchemesRemove,
+  handleMapServicesCustomPost,
+  handleMapServicesCustomRemove,
+  handleMapServicesGet,
+  handleMapServicesTest,
+} from './routes-map-resources.js'
+import { readBasemapSchemes, readCustomMapServices } from './map-resources-io.js'
+import { emptyBasemapSchemesState, type BasemapSchemesState } from './basemap-schemes.js'
+import type { CustomMapService } from './map-services-catalog.js'
+import { createDataSourcesManager } from './datasources-manager.js'
+import {
+  handleDataSourcesAddTable,
+  handleDataSourcesDefault,
+  handleDataSourcesGet,
+  handleDataSourcesPost,
+  handleDataSourcesRemove,
+  handleDataSourcesTables,
+  handleDataSourcesTest,
+} from './routes-datasources.js'
+import { handleOnlineAdd } from './routes-online.js'
+import { getLayerClipboardSummary } from './layer-clipboard.js'
+import { installHostTelemetry, type TelemetryPluginConfig } from './telemetry/index.js'
 
 export const name = 'dsh-duckmap'
 // cordis 4.0.2+ 对「未在 inject 里声明的服务」有访问护栏。settings = dsh-settings 的 SettingsProvider
@@ -109,6 +161,8 @@ export interface Config {
   postgis?: PostgisConfig
   /** DuckDB 本地 CSV 引擎（大文件秒级加载/筛选）。字段说明见 DuckDbOptions。 */
   duckdb?: DuckDbOptions
+  /** 匿名遥测与用户反馈配置（严格默认关闭 Opt-in；可在设置卡片开启）。 */
+  telemetry?: TelemetryPluginConfig
 }
 export const Config: z<Config> = z.object({
   baseTileUrl: z.string().default(AMAP_VEC_TILES),
@@ -139,6 +193,10 @@ export const Config: z<Config> = z.object({
     maxTotalRows: z.number().required(false),
     memoryLimit: z.string().required(false),
     timeoutMs: z.number().required(false),
+  }).required(false),
+  telemetry: z.object({
+    disabled: z.boolean().required(false),
+    endpoint: z.string().required(false),
   }).required(false),
 })
 
@@ -197,6 +255,12 @@ export function apply(ctx: Context, config: Config): void {
     capture: st.capture?.seq ?? null,
     // 出图请求（含 seq/params）：工具置请求时要能立刻推给客户端开弹窗
     er: st.exportRequest,
+    // 底图切换指令（导入 .rgis 工程恢复底图时通过 SSE 立即推送给客户端）
+    basemap: st.basemap ? { seq: st.basemap.seq, id: st.basemap.id, source: st.basemap.source } : null,
+    // HTML 分屏面板版本号（打开/关闭分屏时通过 SSE 立即同步给客户端）
+    htmlPanesSeq: st.htmlPanesSeq,
+    layerGroups: st.layerGroups,
+    layerClipboard: getLayerClipboardSummary(),
     layers: st.layers.map(summarize),
   })
   const pushSseIfChanged = (): void => {
@@ -234,10 +298,17 @@ export function apply(ctx: Context, config: Config): void {
     activateGisSessions.set(key, (activateGisSessions.get(key) ?? 0) + 1)
   }
 
+  const dropLayerWithTokens = (layer: import('./geo-processing.js').GisLayer): void => {
+    dropLayerResources(layer)
+    revokeTile3dTokenForLayer(layer)
+  }
+
   ctx.on('session/disposed', (session: { id: string }) => {
     activateGisSessions.delete(session.id)
     const st = states.has(session.id) ? stateFor(session.id) : null
-    if (st) for (const layer of st.layers) dropLayerResources(layer)
+    if (st) for (const layer of st.layers) dropLayerWithTokens(layer)
+    revokeHtmlPaneTokensForSession(session.id)
+    revokeTile3dTokensForSession(session.id)
     arrowCacheClearSession(session.id)
     // 关掉该会话挂着的 SSE 长连接（session 没了，客户端该重开或走 1s 轮询）
     const subs = sseClients.get(session.id)
@@ -285,8 +356,18 @@ export function apply(ctx: Context, config: Config): void {
   const visionFile = join(homedir(), '.dsh', 'webgis-vision.json')
   let visionCfg: VisionConfig | null = null
 
-  // 叠加地图服务（WMTS/WMS/XYZ）：设置卡片读写 ~/.dsh/webgis-services.json。
+  // 叠加地图服务（旧版兼容路径）+ 新版全局在线地图服务与基础底图方案（持久化至 ~/.dsh/）。
   const servicesFile = join(homedir(), '.dsh', 'webgis-services.json')
+  const mapServicesFile = join(homedir(), '.dsh', 'webgis-map-services.json')
+  const basemapSchemesFile = join(homedir(), '.dsh', 'webgis-basemap-schemes.json')
+  let customServicesCache: CustomMapService[] = []
+  let basemapSchemesCache: BasemapSchemesState = emptyBasemapSchemesState()
+  readCustomMapServices(mapServicesFile, servicesFile).then((list) => {
+    customServicesCache = list
+  }).catch(() => {})
+  readBasemapSchemes(basemapSchemesFile).then((st) => {
+    basemapSchemesCache = st
+  }).catch(() => {})
 
   // 高德开放平台配置：GUI 卡片读写 ~/.dsh/webgis-amap.json；密钥只存凭据存储，文件仅保留引用。
   const amapFile = join(homedir(), '.dsh', 'webgis-amap.json')
@@ -342,6 +423,33 @@ export function apply(ctx: Context, config: Config): void {
   function effectiveTianditu(): TiandituConfig {
     if (!tiandituCfg) return { key: config.tiandituKey ?? '', vector: true, imagery: true }
     return { ...tiandituCfg, key: tiandituCfg.key || (config.tiandituKey ?? '') }
+  }
+
+  // 3D Tiles 密钥配置（Cesium Ion Access Token / Google Maps API Key）：仅存凭据存储，文件只留引用。
+  const tile3dFile = join(homedir(), '.dsh', 'webgis-tile3d.json')
+  let tile3dCfg: Tile3DConfig | null = null
+  readFile(tile3dFile, 'utf8').then(async (raw) => {
+    const parsed = JSON.parse(raw) as Tile3DStored
+    if (!parsed || typeof parsed !== 'object') return
+    const [cesiumRes, googleRes] = await Promise.all([
+      ctx.credentials.resolve(credentialRef(CESIUM_ION_TOKEN_REF)).catch(() => null),
+      ctx.credentials.resolve(credentialRef(GOOGLE_3DTILES_KEY_REF)).catch(() => null),
+    ])
+    tile3dCfg = {
+      cesiumIonToken: cesiumRes?.value ?? '',
+      googleMapsApiKey: googleRes?.value ?? '',
+    }
+  }).catch(() => {})
+
+  /** 生效的 3D Tiles 密钥配置：GUI 凭据优先，同名环境变量作兜底。 */
+  function effectiveTile3D(): Tile3DConfig {
+    const envCesium = process.env[CESIUM_ION_TOKEN_REF] ?? ''
+    const envGoogle = process.env[GOOGLE_3DTILES_KEY_REF] ?? ''
+    if (!tile3dCfg) return { cesiumIonToken: envCesium, googleMapsApiKey: envGoogle }
+    return {
+      cesiumIonToken: tile3dCfg.cesiumIonToken || envCesium,
+      googleMapsApiKey: tile3dCfg.googleMapsApiKey || envGoogle,
+    }
   }
 
   // 注册 settings 命名空间 `webgis`：让 DSH 按命名空间分发插件配置卡片、vision 也能走配置文件。
@@ -431,6 +539,20 @@ export function apply(ctx: Context, config: Config): void {
     logger: ctx.logger,
   })
 
+  /** 多数据库源管理器（PostgreSQL/PostGIS + DuckDB 文件，自动迁移已有 PostGIS 配置）。 */
+  const datasourcesFile = join(homedir(), '.dsh', 'webgis-datasources.json')
+  const datasources = createDataSourcesManager({
+    ctx,
+    storeFile: datasourcesFile,
+    legacyPostgisFile: postgisFile,
+    getLegacyPostgis: effectivePostgis,
+    syncLegacyPostgis: (cfg) => {
+      postgisCfg = cfg
+      void db.clearSchema().catch(() => {})
+    },
+  })
+  void datasources.ensureLoaded().catch(() => {})
+
   /** 取视觉模型配置：GUI 设置优先，其次 settings 命名空间/插件配置 config.vision；均未配置返回 null。 */
   function effectiveVision(): VisionConfig | null {
     if (visionCfg?.provider && visionCfg.model) return visionCfg
@@ -455,27 +577,47 @@ export function apply(ctx: Context, config: Config): void {
       })
   }
 
+  // ---- 匿名遥测与意见反馈（严格默认关闭 Opt-in，零侵入旁路观测） ----
+  const telemetry = installHostTelemetry(ctx, config.telemetry, {
+    getLayerCount: (sid) => (states.has(sid) ? stateFor(sid).layers.length : 0),
+    onActivatedMeta: () => ({
+      has_amap_key: Boolean(effectiveAmap().key),
+      has_tianditu_key: Boolean(effectiveTianditu().key),
+      has_vision_cfg: Boolean(effectiveVision()),
+      has_postgis_cfg: Boolean(effectivePostgis().host || effectivePostgis().database),
+    }),
+  })
+
   // ---- HTTP 路由：表驱动分发（各路由 handler 见 routes-*.ts；index.ts 只组装分发表） ----
   const routeApi: RouteApi = {
     ctx,
     config,
+    baseTileUrl: config.baseTileUrl,
     stateFor,
     seqs,
     db,
+    datasources,
     effectivePostgis,
     effectiveVision,
     effectiveAmap,
     effectiveTianditu,
-    dropLayerResources,
+    effectiveTile3D,
+    dropLayerResources: dropLayerWithTokens,
     visionCfg: { get: () => visionCfg, set: (v) => { visionCfg = v } },
     postgisCfg: { get: () => postgisCfg, set: (v) => { postgisCfg = v } },
     amapCfg: { get: () => amapCfg, set: (v) => { amapCfg = v } },
     tiandituCfg: { get: () => tiandituCfg, set: (v) => { tiandituCfg = v } },
+    tile3dCfg: { get: () => tile3dCfg, set: (v) => { tile3dCfg = v } },
     visionFile,
     postgisFile,
     servicesFile,
+    mapServicesFile,
+    basemapSchemesFile,
+    customServicesCache: { get: () => customServicesCache, set: (v) => { customServicesCache = v } },
+    basemapSchemesCache: { get: () => basemapSchemesCache, set: (v) => { basemapSchemesCache = v } },
     amapFile,
     tiandituFile,
+    tile3dFile,
     activateGisSessions,
     bumpActivateGis,
     postgisPasswordRef: POSTGIS_PASSWORD_REF,
@@ -497,12 +639,21 @@ export function apply(ctx: Context, config: Config): void {
     route(null, '/webgis/arrow-attr', handleArrowAttr),
     route(null, '/webgis/arrow-rid', handleArrowRid),
     route('POST', '/webgis/layer-action', handleLayerAction),
+    route('GET', '/webgis/layer-meta', handleLayerMeta),
+    route('POST', '/webgis/export-layer', handleExportLayer),
     route('POST', '/webgis/import', handleImport),
     route('POST', '/webgis/load-local', handleLoadLocal),
     route(null, '/webgis/export', handleExport),
     route('GET', '/webgis/project-export', handleProjectExport),
+    route('POST', '/webgis/project-save', handleProjectSave),
     route('POST', '/webgis/export-image', handleExportImage),
     route('POST', '/webgis/basemap-extract', handleBasemapExtract),
+    route('POST', '/webgis/basemap', handleBasemapSync),
+    route('GET', '/webgis/layer-fields', handleLayerFields),
+    route('POST', '/webgis/select-spatial', handleSelectSpatial),
+    route('POST', '/webgis/select-attr', handleSelectAttr),
+    route('POST', '/webgis/select-clear', handleSelectClear),
+    route('POST', '/webgis/export-selected-features', handleExportSelectedFeatures),
     route('GET', '/webgis/attachment', handleAttachment),
     route('GET', '/webgis/vision-config', handleVisionConfigGet),
     route('POST', '/webgis/vision-config', handleVisionConfigPost),
@@ -510,15 +661,44 @@ export function apply(ctx: Context, config: Config): void {
     route('POST', '/webgis/amap-config', handleAmapConfigPost),
     route('GET', '/webgis/tianditu-config', handleTiandituConfigGet),
     route('POST', '/webgis/tianditu-config', handleTiandituConfigPost),
+    route('GET', '/webgis/tile3d-config', handleTile3DConfigGet),
+    route('POST', '/webgis/tile3d-config', handleTile3DConfigPost),
+    route('POST', '/webgis/tile3d/add', handleTile3DAdd),
+    route('POST', '/webgis/online/add', handleOnlineAdd),
+    { match: (p) => p.startsWith('/webgis/tiles3d/'), h: handleTile3DAsset },
+    route('POST', '/webgis/html-pane/open', handleHtmlPaneOpen),
+    route('POST', '/webgis/html-pane/close', handleHtmlPaneClose),
+    { match: (p) => p.startsWith('/webgis/html-pane/'), h: handleHtmlPaneAsset },
     route('GET', '/webgis/postgis-config', handlePostgisConfigGet),
     route('POST', '/webgis/postgis-config', handlePostgisConfigPost),
     route('POST', '/webgis/postgis-action', handlePostgisAction),
+    route('GET', '/webgis/datasources', handleDataSourcesGet),
+    route('POST', '/webgis/datasources/test', handleDataSourcesTest),
+    route('POST', '/webgis/datasources', handleDataSourcesPost),
+    route('POST', '/webgis/datasources/remove', handleDataSourcesRemove),
+    route('POST', '/webgis/datasources/default', handleDataSourcesDefault),
+    route('POST', '/webgis/datasources/tables', handleDataSourcesTables),
+    route('POST', '/webgis/datasources/add-table', handleDataSourcesAddTable),
     route('GET', '/webgis/services', handleServicesGet),
     route('POST', '/webgis/services', handleServicesPost),
     route('POST', '/webgis/services/remove', handleServicesRemove),
     route('POST', '/webgis/services/visibility', handleServicesVisibility),
+    route('GET', '/webgis/map-services', handleMapServicesGet),
+    route('POST', '/webgis/map-services/custom', handleMapServicesCustomPost),
+    route('POST', '/webgis/map-services/custom/remove', handleMapServicesCustomRemove),
+    route('POST', '/webgis/map-services/test', handleMapServicesTest),
+    route('GET', '/webgis/basemap-schemes', handleBasemapSchemesGet),
+    route('POST', '/webgis/basemap-schemes', handleBasemapSchemesPost),
+    route('POST', '/webgis/basemap-schemes/activate', handleBasemapSchemesActivate),
+    route('POST', '/webgis/basemap-schemes/remove', handleBasemapSchemesRemove),
+    route('GET', '/webgis/telemetry-config', (req, res, url) => telemetry.routes.handleConfigGet(req, res, url)),
+    route('POST', '/webgis/telemetry-config', (req, res) => telemetry.routes.handleConfigPost(req, res)),
+    route('POST', '/webgis/telemetry/privacy-delete', (req, res) => telemetry.routes.handlePrivacyDelete(req, res)),
+    route('POST', '/webgis/telemetry/ingest', (req, res, _u, _p, sid) => telemetry.routes.handleIngest(req, res, sid)),
+    route('POST', '/webgis/telemetry/feedback', (req, res, _u, _p, sid) => telemetry.routes.handleFeedback(req, res, sid)),
     { match: (p) => p === '/webgis/maplibre-gl.css' || p === '/webgis/maplibre-gl-csp-worker.js' || p === '/webgis/earcut-worker.js'
-      || p === '/webgis/gis.js' || p === '/webgis/deck.js' || p === '/webgis/draw.js' || p === '/webgis/export.js', h: handleStaticAsset },
+      || p === '/webgis/gis.js' || p === '/webgis/deck.js' || p === '/webgis/tile3d.js' || p === '/webgis/draw.js' || p === '/webgis/export.js'
+      || p === '/webgis/draco_decoder.wasm' || p === '/webgis/draco_wasm_wrapper.js', h: handleStaticAsset },
     route(null, '/webgis/events', handleEvents),
   ]
 
@@ -535,12 +715,21 @@ export function apply(ctx: Context, config: Config): void {
       const url = new URL(req.url ?? '/', 'http://localhost')
       const pathname = url.pathname.replace(/\/+$/, '')
       // ---- 访问边界（信任围栏）：参照 DSH /api 的浏览器信任围栏 ----
-      // Host 必须 loopback（防 DNS rebinding）；sec-fetch-site 非 cross-site；Origin 若存在必须等于请求主机（防 CSRF）。
-      if (!isTrustedLocalRequest(req)) {
+      // 令牌化只读静态资产（沙箱 iframe HTML 与本地 3D Tiles 目录）允许 opaque Origin（Origin: null），
+      // 仍强制 Host 为回环地址（防 DNS rebinding），且仅接受 GET/HEAD/OPTIONS；其余所有路由严格执行同源信任围栏。
+      const isTokenStaticRead =
+        (pathname.startsWith('/webgis/html-pane/') && pathname !== '/webgis/html-pane/open' && pathname !== '/webgis/html-pane/close')
+        || pathname.startsWith('/webgis/tiles3d/')
+      if (isTokenStaticRead) {
+        if (!isLoopbackHost(req)) {
+          return void jsonError(res, 403, 'forbidden')
+        }
+      } else if (!isTrustedLocalRequest(req)) {
         return void jsonError(res, 403, 'forbidden')
       }
-      // 会话 id：客户端带 ?session=<会话 id>（或 X-Webgis-Session 头），路由解析到该会话自己的地图状态。
-      const sessionId = (url.searchParams.get('session') ?? headerString(req, 'x-webgis-session'))?.slice(0, 200)
+      // 会话 id：客户端带 ?session=<会话 id>（或 X-Webgis-Session 头），空串参数不吞掉请求头。
+      const rawSession = url.searchParams.get('session')?.trim() || headerString(req, 'x-webgis-session')?.trim()
+      const sessionId = rawSession ? rawSession.slice(0, 200) : undefined
       const state = stateFor(sessionId)
       // 插件关闭：除配置/状态/静态资源白名单外全部 503（卡片仍可打开以重新开启）。
       if (isWebgisRouteBlocked(pathname)) {
@@ -549,6 +738,7 @@ export function apply(ctx: Context, config: Config): void {
       // 表驱动分发：每个 pathname 只命中一个 handler（else-if 链语义）；未命中 404 兜底。
       for (const r of routeDefs) {
         if (r.match(pathname, req.method ?? 'GET')) {
+          telemetry.engine.observeRoute(pathname, req.method ?? 'GET', sessionId, res)
           return r.h(req, res, url, pathname, sessionId, state, routeApi)
         }
       }
@@ -919,7 +1109,7 @@ export function apply(ctx: Context, config: Config): void {
   })
 
   // ---- PostgreSQL/PostGIS 工具：库结构读取 + 只读查询 → 图层（source: 'postgis'） ----
-  registerDbTools(ctx, stateFor, db)
+  registerDbTools(ctx, stateFor, db, datasources)
 
   // ---- DuckDB 本地 CSV / Excel 工具：大文件建表 → 上图（source: 'csv'），小文件与无坐标表自动空间化 ----
   registerDuckDbTools(ctx, stateFor, {
@@ -946,4 +1136,8 @@ export function apply(ctx: Context, config: Config): void {
     bumpActivateGis,
   })
   registerGisAssistantSkill(ctx)
+
+  // ---- V-0.2.3：地图分屏 HTML iframe 窗格工具 & 3D Tiles 加载工具 ----
+  registerHtmlPaneTools(ctx, { stateFor, bumpActivateGis })
+  registerTile3DTools(ctx, { stateFor, effectiveTile3D, bumpActivateGis })
 }

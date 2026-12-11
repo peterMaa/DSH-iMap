@@ -1,10 +1,14 @@
-import { useEffect, useRef, useState, type ComponentType, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type ComponentType, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import maplibregl from 'maplibre-gl'
-import type { GeoJSONSource, Map as MapLibreMap, MapGeoJSONFeature, Point, RasterTileSource } from 'maplibre-gl'
+import type { GeoJSONSource, Map as MapLibreMap, MapGeoJSONFeature, MapMouseEvent, Point, RasterTileSource } from 'maplibre-gl'
+import { booleanIntersects } from '@turf/boolean-intersects'
 import styles from './webgis.module.css'
 import { LayerPanel } from './LayerPanel.js'
-import { AttributeDrawer } from './AttributeDrawer.js'
+import { StyleDrawer } from './StyleDrawer.js'
+import { applyThematicToMap, applyVisualStyleToMap } from './map-render-spec.js'
+import { pickDefaultLabelField } from '../map-style-presets.js'
 import type { ExportPrefill } from './ExportMapDialog.js'
+import type { ExportedFeatureFile, ExportFeaturesDialogProps } from './ExportFeaturesDialog.js'
 import type { WebgisT } from './webgis-i18n.js'
 import { ensure } from './chunk-loader.js'
 import { sessionUrl } from './sessionUrl.js'
@@ -12,22 +16,30 @@ import { postJsonReportingFailure } from './post-json.js'
 import { showFileEntryToast } from './file-entry.js'
 import { prefillComposerDraft } from './composer-prefill.js'
 import { parseViewportInput } from './viewport-input.js'
-import { AMAP_VEC_TILES, BASE_MAPS, baseMapAction, isGcj02Basemap, type BaseMapDef } from '../basemaps.js'
+import { AMAP_VEC_TILES, BASE_MAPS, baseMapAction, isGcj02Basemap, needsTiandituKey, type BaseMapCrs, type BaseMapDef } from '../basemaps.js'
 import { gcj02ToWgs84, transformGeoJsonCoords, wgs84ToGcj02 } from '../crs-gcj02.js'
 import type { OverlayService } from '../webgis-services.js'
 import { BasemapSwitcher } from './BasemapSwitcher.js'
 import { hexbinFC } from './hex-bins.js'
-import type { DeckController, DeckControllerHost } from './deck/controller.js'
+import type { DeckController, DeckControllerHost, TripsPlaybackSnapshot } from './deck/controller.js'
+import type { Tile3DController, Tile3DKeys } from './deck/tile3d-controller.js'
+import { TripsPlaybackBar } from './TripsPlaybackBar.js'
+import { IframePanesDock } from './IframePanesDock.js'
+import { iframePanesStore, useIframePanes, type ServerHtmlPaneEntry } from './html-panes-store.js'
 import type { DeckChartMode } from './deck-charts.js'
 import { geojsonKindOf, rawLineData, rawPointData, rawPolygonData } from './geoarrow-utils.js'
-import type { DisplayMode, FeaturePayload, LayerSummary } from './gis-types.js'
-import type { FeatureCollection } from 'geojson'
+import type { ChartSymbolSpec, DisplayMode, FeaturePayload, LayerGroup, LayerSummary, LayerVisualStyle, ThematicSpec } from './gis-types.js'
+import type { Feature, FeatureCollection, Polygon } from 'geojson'
 import { formatArea, formatDistance, haversineM, pathMeters, polygonAreaM2, ringPathMeters, segmentMeters, type Pt } from './measure-utils.js'
 // 自本文件拆分出的模块级 helper（样式/高亮/浮窗/点击链路/渲染规格）
-import { EMPTY_COLLECTION, applyBaseMap, baseStyle, fmtCoord, ensureDataLayers, ensureMeasureLayers, syncOverlays } from './map-style.js'
+import { EMPTY_COLLECTION, applyBaseMap, baseStyle, fmtCoord, ensureDataLayers, ensureMeasureLayers } from './map-style.js'
 import { useMapMeasure } from './use-map-measure.js'
 import { createLayerSync, type LayerSync } from './layer-sync.js'
-import { SEL_SRC, ensureSelLayers, clearMapSelection, setMapSelection, isSelectionLayerId } from './map-highlight.js'
+import { SEL_SRC, ensureSelLayers, clearMapSelection, setMapSelection, setMapSelectionCollection, isSelectionLayerId } from './map-highlight.js'
+import { useMapSelection, computeSelectionBbox, type LayerSelection, type MapInteractionMode } from './use-map-selection.js'
+import { SelectionToolbar, type SpatialDragResult } from './SelectionToolbar.js'
+import { SelectByAttrModal, type SelectByAttrResult } from './SelectByAttrModal.js'
+import { SelectionBottomDrawer } from './SelectionBottomDrawer.js'
 import { extractBasemapFeatures } from './basemap-extract.js'
 import type { BasemapExportParams } from '../session-state.js'
 import { isScalar, scalarRows, featureTitle, fmtCell, makeAttrTable, buildPopupContent } from './map-popup.js'
@@ -44,10 +56,22 @@ const PICK_TOLERANCE_PX = 8
 
 interface StateResponse {
   baseTileUrl: string
+  /** 当前生效的基础底图方案（新打开的 DuckMap 同步该方案底图组合，第 1 项为默认底图）。 */
+  basemapScheme?: {
+    id: string
+    name: string
+    maps: BaseMapDef[]
+  }
   /** 天地图密钥（插件配置下发）；空串 = 未配置，切换器锁定天地图条目。 */
   tiandituKey: string
   /** 设置页启用的天地图服务；决定切换器显示哪些条目。 */
   tiandituServices?: { vector: boolean; imagery: boolean }
+  /** 3D Tiles 密钥（Cesium Ion / Google 3D Tiles）。 */
+  tile3dKeys?: Tile3DKeys
+  /** 地图分屏 HTML iframe 窗格列表与单调版本号。 */
+  htmlPanes?: ServerHtmlPaneEntry[]
+  htmlPaneFocusId?: string | null
+  htmlPanesSeq?: number
   dataset: { name: string; featureCount: number; visible: boolean } | null
   navigate: { id: number; lng: number; lat: number; zoom?: number } | null
   /** host 请求「捕获当前视图」：seq 变化即需要截一次当前地图（中心为关注点）。 */
@@ -62,8 +86,24 @@ interface StateResponse {
   basemapRequest: { seq: number; params: BasemapExportParams } | null
   /** 导入其它会话工程后待预填的「引用原会话」文本（见新 seq 填入输入框，不自动发送）。 */
   referencePrompt?: { seq: number; text: string; sessionId: string } | null
+  /** 会话底图态（客户端手动切换同步，或打开 .rgis 工程恢复底图时由服务端下发）。 */
+  basemap?: {
+    seq: number
+    id: string
+    name?: string
+    kind?: 'raster' | 'style'
+    url?: string
+    labelUrl?: string
+    crs?: BaseMapCrs
+    tileSize?: number
+    source: 'client' | 'project'
+  } | null
   /** 图层注册表摘要（无 geojson）：rev 变化时按 id 拉全量渲染。 */
   layers: LayerSummary[]
+  /** 单层可折叠图层分组列表。 */
+  layerGroups?: LayerGroup[]
+  /** 进程级全局图层剪贴板状态（支持跨会话粘贴）。 */
+  layerClipboard?: { hasItem: boolean; name?: string; mode?: DisplayMode }
 }
 
 // ---- 底图切换 + 叠加服务 + 样式重建 ----
@@ -88,15 +128,21 @@ interface ExportDialogProps {
 /** 全帧 WebGIS 地图（GIS 模式下填满对话页主区域）。 */
 export function MapView({
   sessionId,
+  sessionCwd,
   t,
   onAskProjectImportMode,
 }: {
   sessionId?: string
+  sessionCwd?: string
   t: WebgisT
   onAskProjectImportMode?: (fileName: string) => Promise<'merge' | 'replace' | null>
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const mapRef = useRef<MapLibreMap | null>(null)
+  /** 提供给 MapLibre IControl（SelectionToolbar）的响应式地图实例。 */
+  const [mapInst, setMapInst] = useState<MapLibreMap | null>(null)
+  /** 地图容器真实像素尺寸（由 ResizeObserver 实时同步，驱动窄屏自动收起与拉宽自动展开）。 */
+  const [mapSize, setMapSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 })
   const markerRef = useRef<maplibregl.Marker | null>(null)
   /** 当前会话 id（随渲染更新；异步轮询/事件回调经 ref 读取最新值）。 */
   const sessionRef = useRef(sessionId)
@@ -106,12 +152,40 @@ export function MapView({
   tRef.current = t
   /** 点击属性浮窗（maplibre Popup）：同一时刻最多一个，新点击/空点击/捕获会先关闭旧的。 */
   const popupRef = useRef<maplibregl.Popup | null>(null)
-  /** 关闭属性浮窗（新点击/空点击/视图捕获/卸载时复用；只依赖 ref，可在组件各处调用）。 */
+  /** 跨图层持久要素选中态 + 交互模式（默认平移 pan）。 */
+  const mapSel = useMapSelection()
+  /** 地图分屏 HTML iframe 状态（驱动 Flex 左右/上下分屏布局）。 */
+  const iframeSnap = useIframePanes()
+  /** TripsLayer 轨迹动画控制条实时快照（仅存在可见 trips 图层时非空）。 */
+  const [tripsSnap, setTripsSnap] = useState<TripsPlaybackSnapshot | null>(null)
+  const tripsUnsubRef = useRef<(() => void) | null>(null)
+  /** Tile3DLayer 独立懒 chunk 控制器引用与加载 Promise（按需加载 assets/tile3d.js）。 */
+  const tile3dRef = useRef<Tile3DController | null>(null)
+  const tile3dPromiseRef = useRef<Promise<Tile3DController> | null>(null)
+  const tile3dKeysRef = useRef<Tile3DKeys>({ cesiumIonToken: '', googleMapsApiKey: '' })
+  const warnedTile3dGcjRef = useRef(false)
+  const [attrSelectOpen, setAttrSelectOpen] = useState(false)
+  const [attrSelectLayerId, setAttrSelectLayerId] = useState<string | null>(null)
+  const [bottomDrawerOpen, setBottomDrawerOpen] = useState(false)
+  const [bottomLayerId, setBottomLayerId] = useState<string | null>(null)
+  const [bottomOnlySelected, setBottomOnlySelected] = useState(true)
+  const [bottomOpenSeq, setBottomOpenSeq] = useState(0)
+  const [exportFeaturesOpen, setExportFeaturesOpen] = useState(false)
+  const [ExportFeaturesDialogComp, setExportFeaturesDialogComp] = useState<ComponentType<ExportFeaturesDialogProps> | null>(null)
+  /** 立即触发一次 /webgis/state 轮询的钩子（导出新图层后秒级回显）。 */
+  const pollNowRef = useRef<(() => Promise<void>) | null>(null)
+  /** 最近一次已应用的工程底图还原序号（防止重复切换）。 */
+  const lastProjectBasemapSeqRef = useRef(0)
+  /** 关闭属性浮窗（新点击/空点击/视图捕获/卸载时复用；只依赖 ref，可在组件各处调用）。
+   *  若当前存在持久多要素选中集，关闭临时属性浮窗后立即恢复持久选中高亮（避免 pan 模式单点临时高亮残留）。 */
   const closePopup = (): void => {
     popupRef.current?.remove()
     popupRef.current = null
-    // 关闭浮窗/空点击/右键时一并清掉点击高亮（maplibre 的 gis-sel 与 deck 侧各一份：
-    // 点中的要素由哪个渲染器画就由哪个高亮，两处都要清，否则会残留上一次的高亮）。
+    if (mapSel.selectionRef.current.totalSelected > 0) {
+      syncSelectionHighlightRef.current()
+      return
+    }
+    // 关闭浮窗/空点击/右键时一并清掉临时点击高亮（maplibre 的 gis-sel 与 deck 侧各一份）。
     const m = mapRef.current
     if (m) {
       try { clearMapSelection(m) } catch { /* 样式未就绪/已卸载：忽略 */ }
@@ -190,9 +264,65 @@ export function MapView({
   const renderCache = useRef<Record<string, FeatureCollection>>({})
   /** 当前激活的聚合层 id（点击放大用；syncLayers 维护）。 */
   const clusterLayerIds = useRef<Set<string>>(new Set())
-  /** 图层面板数据（轮询 /webgis/state 回填）与当前打开属性的图层。 */
+  /** 图层面板数据（轮询 /webgis/state 回填）与全局唯一右侧符号系统抽屉状态。 */
   const [layers, setLayers] = useState<LayerSummary[]>([])
-  const [attrLayer, setAttrLayer] = useState<LayerSummary | null>(null)
+  const [layerGroups, setLayerGroups] = useState<LayerGroup[]>([])
+  const [layerClipboard, setLayerClipboard] = useState<{ hasItem: boolean; name?: string; mode?: DisplayMode }>({ hasItem: false })
+  const [rightDrawer, setRightDrawer] = useState<{ kind: 'style'; layerId: string } | null>(null)
+  const activeDrawerLayer = rightDrawer
+    ? (layers.find((l) => l.id === rightDrawer.layerId) ?? null)
+    : null
+  // 当前绑定图层被删除或清空时自动关闭抽屉
+  useEffect(() => {
+    if (rightDrawer && !layers.some((l) => l.id === rightDrawer.layerId)) {
+      setRightDrawer(null)
+    }
+  }, [rightDrawer, layers])
+
+  /** 地图样式面板 60fps 乐观渲染：直接改 MapLibre/Deck 画布并同步本地图层摘要。 */
+  const handleOptimisticStyle = (layerId: string, nextStyle: LayerVisualStyle, clearThematic: boolean): void => {
+    const target = layers.find((l) => l.id === layerId)
+    if (!target) return
+    const nextLayer: LayerSummary = {
+      ...target,
+      visualStyle: nextStyle,
+      color: nextStyle.strokeColor,
+      fillColor: nextStyle.fillColor,
+      pointStrokeWidth: nextStyle.strokeWidth,
+      ...(clearThematic ? { thematic: undefined } : {}),
+    }
+    const labelField = nextStyle.labelField ?? pickDefaultLabelField(target.labelFields)
+    applyVisualStyleToMap(mapRef.current, layerId, nextStyle, {
+      visible: target.visible,
+      thematic: nextLayer.thematic,
+      labelField,
+    })
+    if (target.renderer === 'deck' && deckRef.current?.hasRaw(layerId)) {
+      deckRef.current.rebuildRaw(nextLayer)
+    }
+    setLayers((prev) => prev.map((l) => (l.id === layerId ? nextLayer : l)))
+  }
+
+  /** 分级色彩 60fps 乐观渲染：立即更新填充色表达式并触发 syncLayers 补投影字段（若尚未投影）。 */
+  const handleOptimisticThematic = (layerId: string, thematic: ThematicSpec | undefined): void => {
+    const target = layers.find((l) => l.id === layerId)
+    if (!target) return
+    const nextLayer: LayerSummary = { ...target, thematic }
+    applyThematicToMap(mapRef.current, layerId, thematic, target.visualStyle?.fillColor ?? target.fillColor ?? target.color)
+    if (target.renderer === 'deck' && deckRef.current?.hasRaw(layerId)) {
+      deckRef.current.rebuildRaw(nextLayer)
+    }
+    const next = layers.map((l) => (l.id === layerId ? nextLayer : l))
+    setLayers(next)
+    if (mapRef.current) void layerSyncRef.current?.syncLayers(mapRef.current, next)
+  }
+
+  /** 叠加图表符号乐观同步：立即更新本地摘要并驱动 layerSync 绘制 Canvas2D 图表层。 */
+  const handleOptimisticChart = (layerId: string, chartSymbol: ChartSymbolSpec | undefined): void => {
+    const next = layers.map((l) => (l.id === layerId ? { ...l, chartSymbol } : l))
+    setLayers(next)
+    if (mapRef.current) void layerSyncRef.current?.syncLayers(mapRef.current, next)
+  }
   /** 出图弹窗开关。 */
   const [exportOpen, setExportOpen] = useState(false)
   /** 底部状态条：当前缩放级别 + 中心点（WGS-84），move/zoom 结束后刷新；null = 地图未就绪前不显示。 */
@@ -223,6 +353,16 @@ export function MapView({
       })
       .catch((err: unknown) => console.warn('[webgis] export chunk 加载失败', err))
   }
+  /** 打开「导出要素」弹窗（与出图共用 export 懒 chunk）。 */
+  const openExportFeatures = (): void => {
+    setExportFeaturesOpen(true)
+    void ensure('export')
+      .then((m) => {
+        const C = m.ExportFeaturesDialog as ComponentType<ExportFeaturesDialogProps> | undefined
+        if (C) setExportFeaturesDialogComp(() => C)
+      })
+      .catch((err: unknown) => console.warn('[webgis] export chunk 加载失败', err))
+  }
   /**
    * 关闭出图弹窗。若有 AI 在等这次出图（`webgis_export_map` 的等待），回传一个「用户取消」信号 ——
    * 否则 host 只能干等到 60s 超时才返回，用户看到的是"工具卡住了"。
@@ -241,6 +381,9 @@ export function MapView({
   }
   /** 当前底图（左下角切换器）；默认条目（default）url 为空，apply 时用 /webgis/state 的 baseTileUrl 填。 */
   const [baseMap, setBaseMap] = useState<BaseMapDef>(() => BASE_MAPS.find((d) => d.id === 'default') ?? BASE_MAPS[0]!)
+  /** 本次会话启动时锁定的基础底图方案（保存新方案并启用后，新打开的 DuckMap 同步生效）。 */
+  const [schemeInfo, setSchemeInfo] = useState<{ id: string; maps: BaseMapDef[] }>({ id: 'default', maps: BASE_MAPS })
+  const schemeAppliedRef = useRef(false)
   const baseMapRef = useRef(baseMap)
   baseMapRef.current = baseMap
   /** 当前底图是否处于 GCJ-02 坐标系（高德系列为 true；天地图/OpenFreeMap/Esri 为 false）。 */
@@ -260,7 +403,6 @@ export function MapView({
   const drawingActiveRef = useRef(false)
   /** 样式重建去重（style.load 可能重复触发）。 */
   const styleRebuildPending = useRef(false)
-  const lastServicesFetch = useRef(0)
   /** deck.gl 运行时控制器（出图 overlay / raw 分级拉取 / 点选回查 / trips 动画；实现见 ./deck/controller.ts）。
    *  不再建图时 eager 构造：首个「需 deck 渲染」的图层出现时经 {@link ensureDeckForMap} 懒建。 */
   const deckRef = useRef<DeckController | null>(null)
@@ -275,8 +417,12 @@ export function MapView({
       if (typeof factory !== 'function') throw new Error('deck chunk 未导出 createDeckController')
       deckRef.current = factory({
         getSessionId: () => sessionRef.current,
-        getCachedData: (id) => dataCache.current[id],
+        getCachedData: (id) => dataCache.current[id] ?? renderCache.current[id],
         onArrowFallbackGeojson: (id, fc) => { dataCache.current[id] = fc },
+      })
+      tripsUnsubRef.current?.()
+      tripsUnsubRef.current = deckRef.current.onTripsSnapshot((snap) => {
+        setTripsSnap(snap)
       })
       return deckRef.current
     })
@@ -291,14 +437,88 @@ export function MapView({
     try {
       const deck = await getDeck()
       deck.setMap(map)
-      // interleaved overlay 需 map load 后 WebGL painter 就绪：已 load 则即时建，否则交给 load once（首个
-      // deck 层晚于 map load 出现时 map.loaded() 已 true → 即时可用，无旧 once('load') 竞态）。
-      if (map.loaded()) deck.ensureOverlay()
-      else map.once('load', () => { deckRef.current?.ensureOverlay(); deckRef.current?.syncLayers() })
+      // interleaved overlay 需 WebGL painter 与样式就绪：MapLibre 的 map.loaded() 在底图瓦片加载中会返回 false，
+      // 若此前 'load' 事件已触发，仅挂 once('load') 会永久失联——改用 isStyleLoaded() || loaded() + idle 兜底。
+      if (map.isStyleLoaded() || map.loaded()) deck.ensureOverlay()
+      else map.once('idle', () => { deckRef.current?.ensureOverlay(); deckRef.current?.syncLayers() })
       return deck
     } catch (err) {
       console.warn('[MapView] deck chunk 加载失败，本轮跳过该图层（下轮图层状态变更时重试）', err)
       return null
+    }
+  }
+
+  /** 按需加载 tile3d 懒 chunk（仅当会话出现 3D Tiles 图层时触发，不拖慢首屏）。 */
+  const ensureTile3DForMap = async (map: MapLibreMap): Promise<Tile3DController | null> => {
+    if (tile3dRef.current) {
+      tile3dRef.current.attach(map)
+      return tile3dRef.current
+    }
+    if (!tile3dPromiseRef.current) {
+      const p = ensure('tile3d').then((m) => {
+        const factory = m.createTile3DController as (() => Tile3DController) | undefined
+        if (typeof factory !== 'function') throw new Error('tile3d chunk 未导出 createTile3DController')
+        const ctrl = factory()
+        ctrl.setKeys(tile3dKeysRef.current)
+        ctrl.setOnTilesetLoad((info) => {
+          const curMap = mapRef.current
+          if (!curMap) return
+          curMap.flyTo({
+            center: [info.lng, info.lat],
+            zoom: info.zoom,
+            pitch: 52,
+            bearing: -15,
+            duration: 1200,
+          })
+        })
+        ctrl.setOnTileError((_id, name, message) => {
+          showFileEntryToast('fail', `${tRef.current('tile3d.loadFailed', { name })}: ${message}`, 6000)
+        })
+        tile3dRef.current = ctrl
+        return ctrl
+      })
+      tile3dPromiseRef.current = p
+      p.catch(() => { if (tile3dPromiseRef.current === p) tile3dPromiseRef.current = null })
+    }
+    try {
+      const ctrl = await tile3dPromiseRef.current
+      ctrl.attach(map)
+      return ctrl
+    } catch (err) {
+      console.warn('[MapView] tile3d chunk 加载失败', err)
+      return null
+    }
+  }
+
+  const handleZoomToTile3D = (layerId: string): void => {
+    const map = mapRef.current
+    const target = tile3dRef.current?.getViewTarget(layerId)
+    if (!map || !target) return
+    map.flyTo({
+      center: [target.lng, target.lat],
+      zoom: target.zoom,
+      pitch: 52,
+      bearing: -15,
+      duration: 900,
+    })
+  }
+
+  /** 右键「缩放至图层」：矢量层按全量 BBox 飞入（高德底图自动转 GCJ-02）；3D Tiles 走三维俯仰飞入。 */
+  const handleZoomToLayer = (layer: LayerSummary): void => {
+    if (layer.mode === 'tile3d') {
+      handleZoomToTile3D(layer.id)
+      return
+    }
+    const map = mapRef.current
+    if (!map || !layer.bbox || layer.bbox.length < 4) return
+    const [w, s, e, n] = layer.bbox
+    if (![w, s, e, n].every(Number.isFinite)) return
+    const [x1, y1] = isGcj02Ref.current ? wgs84ToGcj02(w, s) : [w, s]
+    const [x2, y2] = isGcj02Ref.current ? wgs84ToGcj02(e, n) : [e, n]
+    if (Math.abs(x2 - x1) < 1e-6 && Math.abs(y2 - y1) < 1e-6) {
+      map.flyTo({ center: [x1, y1], zoom: Math.max(map.getZoom(), 14), duration: 700 })
+    } else {
+      map.fitBounds([[x1, y1], [x2, y2]], { padding: 64, maxZoom: 17, duration: 700 })
     }
   }
 
@@ -313,11 +533,14 @@ export function MapView({
       center: wgs84ToGcj02(104, 35),
       zoom: 3.5,
       attributionControl: false,
+      // 启用本机 CJK 字体渲染中文地名标注，避免远程拉取中文字形 PBF 导致缺失/卡顿。
+      localIdeographFontFamily: "'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif",
       // 必须保留绘制缓冲区：否则浏览器合成后清空 WebGL buffer，
       // getCanvas().toDataURL() 截图是空白（点击截图就只剩合成上去的图钉）。
       preserveDrawingBuffer: true,
     })
     mapRef.current = map
+    setMapInst(map)
     ;(window as unknown as Record<string, unknown>).__webgisMap = map
     ;(window as unknown as Record<string, unknown>).__webgisBasemapCrs = isGcj02Ref.current ? 'GCJ02' : 'WGS84'
     map.addControl(new maplibregl.NavigationControl(), 'top-left')
@@ -377,6 +600,13 @@ export function MapView({
       if (measure.onMapClick(map, e)) return
       // 绘图工具条激活时（点/线/面/贝塞尔/选择）：点击让位给 terradraw，不做属性查询/落图钉/pick。
       if (drawingActiveRef.current) return
+      // 空间选择模式：拉框/套索交由 SelectionToolbar 拖拽覆层处理；单击点选走要素多选（不落红图钉、不弹阻塞浮窗）。
+      const selMode = mapSel.modeRef.current
+      if (selMode === 'select-box' || selMode === 'select-lasso') return
+      if (selMode === 'select-point') {
+        void handlePointSelectRef.current(map, e)
+        return
+      }
       const clusterHits = map.queryRenderedFeatures(e.point, { layers: [...clusterLayerIds.current] })
       const cluster = clusterHits[0]
       if (cluster?.properties?.cluster_id != null) {
@@ -478,7 +708,8 @@ export function MapView({
         }
         // geojson 原始层（materialized 大层 / 多族混合 / 面）：分族子层 id 带 kind 后缀，pickObject 的 index
         // 对齐对应族（rawPolygonData/rawLineData/rawPointData）过滤数组；旧单族层无后缀时按首族兜底。
-        const cachedFC = dataCache.current[deckRawId]
+        const fullCachedFC = dataCache.current[deckRawId]
+        const cachedFC = fullCachedFC ?? renderCache.current[deckRawId]
         if (cachedFC) {
           const kind = deckRawKind ?? (geojsonKindOf(cachedFC) as 'point' | 'line' | 'polygon')
           const f =
@@ -486,6 +717,49 @@ export function MapView({
             : kind === 'line' ? rawLineData(cachedFC)[deckHit.index]
             : rawPointData(cachedFC)[deckHit.index]
           if (f?.properties) {
+            const lightId = !fullCachedFC ? f.properties[RENDER_LAYER_KEY] : undefined
+            const lightRow = !fullCachedFC ? f.properties[RENDER_ROW_KEY] : undefined
+            if (typeof lightId === 'string' && typeof lightRow === 'number') {
+              closePopup()
+              deckRef.current?.setSelection(f.geometry)
+              const popup = new maplibregl.Popup({
+                closeButton: true,
+                closeOnClick: false,
+                maxWidth: '340px',
+                offset: 12,
+              })
+              popupRef.current = popup
+              const loadingEl = document.createElement('div')
+              loadingEl.className = styles.popupRoot!
+              loadingEl.textContent = tRef.current('attr.loading')
+              popup.setLngLat([lng, lat]).setDOMContent(loadingEl).addTo(map)
+              void fetch(
+                sessionUrl(sessionRef.current, `/webgis/layer-row?id=${encodeURIComponent(lightId)}&row=${lightRow}`),
+                { cache: 'no-store' },
+              )
+                .then((r) => (r.ok ? (r.json() as Promise<{ ok?: boolean; name?: string; message?: string; attrs?: Record<string, unknown> }>) : null))
+                .then((d) => {
+                  if (!d?.ok || !d.attrs) {
+                    closePopup()
+                    return
+                  }
+                  const reposition = (): void => { popup.setLngLat(popup.getLngLat()) }
+                  const feat: FeaturePayload = {
+                    id: null,
+                    layer: d.name ?? lightId,
+                    source: 'layer',
+                    geometryType: f.geometry.type,
+                    properties: d.attrs,
+                  }
+                  popup.setDOMContent(buildPopupContent(feat, tRef.current, reposition))
+                  recordPick(map, wgsLng, wgsLat, [feat], undefined, sessionRef.current, true, [lng, lat])
+                })
+                .catch((err) => {
+                  console.warn('[MapView] deck 轻量层行号属性查询失败', lightId, err)
+                  closePopup()
+                })
+              return
+            }
             const feature: FeaturePayload = {
               id: null,
               layer: deckRawId,
@@ -624,13 +898,25 @@ export function MapView({
     const onMeasureKey = (e: KeyboardEvent): void => { measure.onKeyDown(e) }
     window.addEventListener('keydown', onMeasureKey)
 
-    const onResize = () => map.resize()
+    const syncMapSize = (): void => {
+      const w = Math.round(container.clientWidth)
+      const h = Math.round(container.clientHeight)
+      setMapSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }))
+    }
+    syncMapSize()
+    const onResize = (): void => {
+      map.resize()
+      syncMapSize()
+    }
     window.addEventListener('resize', onResize)
-    // 容器尺寸变化（地图层 left 被推进到会话列表之后、GIS 布局切换等）时同步地图大小，
-    // 保证 canvas/图框中心与可见区域一致。map.resize() 只改 canvas 不改容器，不会死循环。
+    // 容器尺寸变化（地图层 left 被推进到会话列表之后、拖动分隔条、GIS 布局切换等）时同步地图大小与响应式宽度，
+    // 保证 canvas/图框中心与可见区域一致，并驱动图层面板与工具提示动态收起/展开。
     let resizeObserver: ResizeObserver | undefined
     if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => map.resize())
+      resizeObserver = new ResizeObserver(() => {
+        map.resize()
+        syncMapSize()
+      })
       resizeObserver.observe(container)
     }
     return () => {
@@ -638,8 +924,13 @@ export function MapView({
       window.removeEventListener('keydown', onMeasureKey)
       resizeObserver?.disconnect()
       if (viewRefreshTimer.id) window.clearTimeout(viewRefreshTimer.id)
+      tripsUnsubRef.current?.()
+      tripsUnsubRef.current = null
       deckRef.current?.dispose()
       deckRef.current = null
+      tile3dRef.current?.destroy()
+      tile3dRef.current = null
+      tile3dPromiseRef.current = null
       markerRef.current?.remove()
       markerRef.current = null
       popupRef.current?.remove()
@@ -647,8 +938,688 @@ export function MapView({
       delete (window as unknown as Record<string, unknown>).__webgisMap
       map.remove()
       mapRef.current = null
+      setMapInst(null)
     }
   }, [])
+
+  // ---- 跨图层选中高亮同步 + 底图切换/工程底图还原 + 空间点选/框选/套索 ----
+
+  const { selectionRef: mapSelectionRef, pruneRemovedLayers, clearSelection: clearMapSelState } = mapSel
+  const prevSessionIdRef = useRef(sessionId)
+
+  // 切换/新开会话时立即清空旧会话残留的图层列表与选中状态，并立刻轮询新会话，
+  // 彻底避免旧会话图层数污染 LayerPanel 的自动展开基线。
+  useEffect(() => {
+    if (prevSessionIdRef.current === sessionId) return
+    prevSessionIdRef.current = sessionId
+    setLayers([])
+    setLayerGroups([])
+    lastLayersRef.current = []
+    pollFpRef.current = ''
+    lastProjectBasemapSeqRef.current = 0
+    schemeAppliedRef.current = false
+    warnedTile3dGcjRef.current = false
+    iframePanesStore.resetForSessionSwitch()
+    tile3dRef.current?.sync([])
+    setTripsSnap(null)
+    setRightDrawer(null)
+    setBottomDrawerOpen(false)
+    clearMapSelState({ resetMode: true })
+    const m = mapRef.current
+    if (m) {
+      try { clearMapSelection(m) } catch { /* 忽略 */ }
+    }
+    deckRef.current?.clearSelection()
+    void pollNowRef.current?.()
+  }, [sessionId, clearMapSelState])
+
+  /** 把当前持久选中集同步渲染到 MapLibre（gis-sel-*）与 Deck.gl（gis-sel-polygon/line/point）。 */
+  const syncSelectionHighlight = useCallback((): void => {
+    const map = mapRef.current
+    if (!map) return
+    const byLayer = mapSelectionRef.current.byLayer
+    const entries = Object.values(byLayer)
+    if (entries.length === 0) {
+      try { clearMapSelection(map) } catch { /* 忽略 */ }
+      deckRef.current?.clearSelection()
+      return
+    }
+    const MAX_PER_RENDERER = 5000
+    const maplibreFeats: Feature[] = []
+    const deckFeats: Feature[] = []
+    const layerMap = new Map(lastLayersRef.current.map((l) => [l.id, l]))
+
+    for (const sel of entries) {
+      if (sel.totalCount <= 0) continue
+      const summary = layerMap.get(sel.layerId)
+      const isDeck = sel.renderer === 'deck' || summary?.renderer === 'deck'
+      const isArrow = isDeck && summary?.dataFormat === 'arrow'
+      const target = isDeck ? deckFeats : maplibreFeats
+      const remaining = Math.max(0, MAX_PER_RENDERER - target.length)
+      if (remaining === 0) continue
+
+      const wgsFeats: Feature[] = []
+      if (sel.rowIndices && sel.rowIndices.length > 0) {
+        const srcFc = dataCache.current[sel.layerId] ?? renderCache.current[sel.layerId]
+        if (srcFc) {
+          for (const idx of sel.rowIndices) {
+            if (wgsFeats.length >= remaining) break
+            const f = srcFc.features[idx]
+            if (f?.geometry) wgsFeats.push(f)
+          }
+        }
+      }
+      if (wgsFeats.length === 0 && sel.previewFeatures && sel.previewFeatures.length > 0) {
+        for (const f of sel.previewFeatures) {
+          if (wgsFeats.length >= remaining) break
+          if (f?.geometry) wgsFeats.push(f)
+        }
+      }
+      if (wgsFeats.length === 0) continue
+
+      // MapLibre 层与 Deck GeoJSON 层在高德底图下均已转 GCJ-02；Deck Arrow 层保持原始 WGS-84。
+      const needGcj = isGcj02Ref.current && !isArrow
+      const projected = needGcj
+        ? transformGeoJsonCoords({ type: 'FeatureCollection', features: wgsFeats }, wgs84ToGcj02).features
+        : wgsFeats
+      for (const f of projected) target.push(f)
+    }
+
+    try {
+      setMapSelectionCollection(map, { type: 'FeatureCollection', features: maplibreFeats })
+    } catch { /* 样式未就绪时忽略 */ }
+    if (deckFeats.length > 0) {
+      deckRef.current?.setSelection({ type: 'FeatureCollection', features: deckFeats })
+    } else {
+      deckRef.current?.clearSelection()
+    }
+  }, [mapSelectionRef])
+
+  const syncSelectionHighlightRef = useRef(syncSelectionHighlight)
+  syncSelectionHighlightRef.current = syncSelectionHighlight
+
+  useEffect(() => {
+    syncSelectionHighlight()
+  }, [mapSel.selection.rev, baseMap, syncSelectionHighlight])
+
+  // 图层删除后自动清理失效选中项；若原有选中项因图层被删而清零，同步收起底部浮窗。
+  useEffect(() => {
+    const hadSelected = mapSelectionRef.current.totalSelected > 0
+    pruneRemovedLayers(new Set(layers.map((l) => l.id)))
+    if (hadSelected && mapSelectionRef.current.totalSelected === 0) {
+      setBottomDrawerOpen(false)
+    }
+  }, [layers, mapSelectionRef, pruneRemovedLayers])
+
+  const prevTotalSelectedRef = useRef(0)
+  useEffect(() => {
+    if (prevTotalSelectedRef.current > 0 && mapSel.selection.totalSelected === 0) {
+      setBottomDrawerOpen(false)
+    }
+    prevTotalSelectedRef.current = mapSel.selection.totalSelected
+  }, [mapSel.selection.totalSelected])
+
+  /** 统一底图切换：更新坐标系标记、补偿相机与缓存、可选同步至服务端 POST /webgis/basemap。 */
+  const applyBasemapDef = useCallback(async (
+    def: BaseMapDef,
+    opts?: { syncToServer?: boolean; compensateCamera?: boolean },
+  ): Promise<void> => {
+    const map = mapRef.current
+    const prevGcj = isGcj02Ref.current
+    const nextGcj = isGcj02Basemap(def, stBaseTileUrlRef.current)
+    isGcj02Ref.current = nextGcj
+    ;(window as unknown as Record<string, unknown>).__webgisBasemapCrs = nextGcj ? 'GCJ02' : 'WGS84'
+    setBaseMap(def)
+    if (opts?.syncToServer) {
+      void fetch(sessionUrl(sessionRef.current, '/webgis/basemap'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: def.id,
+          name: def.name,
+          kind: def.kind,
+          url: def.url,
+          ...(def.labelUrl ? { labelUrl: def.labelUrl } : {}),
+          ...(def.crs ? { crs: def.crs } : {}),
+          ...(def.tileSize ? { tileSize: def.tileSize } : {}),
+        }),
+      }).catch(() => {})
+    }
+    if (map) {
+      if ((opts?.compensateCamera ?? true) && prevGcj !== nextGcj) {
+        const c = map.getCenter()
+        const [ncLng, ncLat] = nextGcj ? wgs84ToGcj02(c.lng, c.lat) : gcj02ToWgs84(c.lng, c.lat)
+        map.jumpTo({ center: [ncLng, ncLat] })
+      }
+      await applyBaseMap(map, def, [stBaseTileUrlRef.current || AMAP_VEC_TILES], stTiandituKeyRef.current)
+      if (prevGcj !== nextGcj) {
+        const dsFc = dataCache.current.dataset
+        const dataSrc = map.getSource('data') as GeoJSONSource | undefined
+        if (dsFc && dataSrc) {
+          const projDs = nextGcj ? transformGeoJsonCoords(dsFc, wgs84ToGcj02) : dsFc
+          dataSrc.setData({
+            ...projDs,
+            features: projDs.features.map((f, idx) => ({
+              ...f,
+              properties: { ...(f.properties ?? {}), [RENDER_ROW_KEY]: idx, [RENDER_LAYER_KEY]: 'dataset' },
+            })),
+          })
+        }
+        await layerSyncRef.current?.syncLayers(map, lastLayersRef.current, false)
+      }
+      syncSelectionHighlightRef.current()
+    }
+  }, [])
+
+  const applyBasemapDefRef = useRef(applyBasemapDef)
+  applyBasemapDefRef.current = applyBasemapDef
+
+  /** 解析工程 .rgis 恢复下发的底图规格（内置匹配 / 自定义合成 / 天地图缺密钥自动降级提示）。 */
+  const resolveProjectBasemapDef = (
+    bm: NonNullable<StateResponse['basemap']>,
+    tdtKey: string,
+  ): BaseMapDef => {
+    const builtin = BASE_MAPS.find((d) => d.id === bm.id)
+    let target: BaseMapDef
+    if (builtin) {
+      target = builtin
+    } else if (bm.url) {
+      const crs: BaseMapCrs = bm.crs ?? (/autonavi\.com|amap\.com/i.test(bm.url) ? 'GCJ02' : 'WGS84')
+      target = {
+        id: bm.id || 'custom-project',
+        name: bm.name || bm.id || '工程底图',
+        category: bm.kind === 'style' ? '矢量' : '矢量',
+        kind: bm.kind === 'style' ? 'style' : 'raster',
+        url: bm.url,
+        ...(bm.labelUrl ? { labelUrl: bm.labelUrl } : {}),
+        crs,
+        tileSize: bm.tileSize ?? 256,
+      }
+    } else {
+      target = BASE_MAPS[0]!
+    }
+    if (needsTiandituKey(target) && !tdtKey) {
+      showFileEntryToast(
+        'fail',
+        tRef.current('meta.lang') === 'en'
+          ? 'Project basemap requires a Tianditu key; fell back to default basemap'
+          : '工程底图为天地图，但未配置天地图密钥，已自动降级为默认底图',
+        5500,
+      )
+      return BASE_MAPS[0]!
+    }
+    return target
+  }
+
+  /** 空间选择：单击点选（支持 Shift 添加、Ctrl/Cmd 移除、普通替换；兼容 MapLibre 与 Deck 层）。 */
+  const handlePointSelect = async (map: MapLibreMap, e: MapMouseEvent): Promise<void> => {
+    const ev = e.originalEvent
+    const combineMode: 'new' | 'add' | 'remove' = ev.shiftKey
+      ? 'add'
+      : (ev.ctrlKey || ev.metaKey)
+        ? 'remove'
+        : 'new'
+    const layerMap = new Map(lastLayersRef.current.map((l) => [l.id, l]))
+
+    // 1) 优先检测 Deck.gl 原始图层（Arrow / Raw GeoJSON）
+    const deckHit = deckRef.current?.pickObject(e.point.x, e.point.y)
+    const deckRawMatch = deckHit?.picked && deckHit.layer?.id
+      ? /^deck-(.+?)-raw(-(?:point|line|polygon))?$/.exec(deckHit.layer.id)
+      : null
+    const deckRawId = deckRawMatch?.[1] ?? null
+    const deckRawKind = (deckRawMatch?.[2]?.slice(1) as 'point' | 'line' | 'polygon' | undefined) ?? null
+    if (deckRawId && deckHit) {
+      const summary = layerMap.get(deckRawId)
+      const layerName = summary?.name ?? deckRawId
+      const arrowTable = deckRef.current?.arrowTableFor(deckRawId)
+      if (arrowTable) {
+        const ridChild = arrowTable.getChild('__rid')
+        const rid = ridChild == null ? null : Number(ridChild.get(deckHit.index))
+        if (rid !== null && Number.isFinite(rid)) {
+          try {
+            const r = await fetch(sessionUrl(sessionRef.current, `/webgis/arrow-rid?id=${encodeURIComponent(deckRawId)}&rid=${rid}`), { cache: 'no-store' })
+            const d = r.ok ? (await r.json() as { ok?: boolean; name?: string; attrs?: Record<string, unknown>; geometry?: Feature['geometry'] }) : null
+            if (d?.ok && d.geometry) {
+              const feat: Feature = { type: 'Feature', id: rid, properties: { ...(d.attrs ?? {}), __rid: rid }, geometry: d.geometry }
+              mapSel.applyLayerSelection(
+                { layerId: deckRawId, layerName: d.name ?? layerName, rids: [rid], totalCount: 1, previewFeatures: [feat], renderer: 'deck' },
+                { combineMode, replaceAll: combineMode === 'new' },
+              )
+              setBottomLayerId(deckRawId)
+              setBottomDrawerOpen(true)
+              return
+            }
+          } catch { /* ignore */ }
+        } else {
+          // duckCoords 点表（>10万 CSV 无 __rid 列进 Arrow）：取精确坐标回查 /webgis/arrow-attr 并消费服务端回传的 rid
+          let pt: [number, number] | undefined
+          const v = arrowTable.getChild('__geometry')?.get(deckHit.index)
+          if (v != null && typeof (v as { [Symbol.iterator]?: unknown })[Symbol.iterator] === 'function') {
+            const arr = Array.from(v as ArrayLike<number>)
+            if (arr.length >= 2 && Number.isFinite(arr[0]) && Number.isFinite(arr[1])) {
+              pt = [Number(arr[0]), Number(arr[1])]
+            }
+          }
+          const dlon = pt?.[0] ?? e.lngLat.lng
+          const dlat = pt?.[1] ?? e.lngLat.lat
+          try {
+            const r = await fetch(
+              sessionUrl(sessionRef.current, `/webgis/arrow-attr?id=${encodeURIComponent(deckRawId)}&lon=${dlon}&lat=${dlat}`),
+              { cache: 'no-store' },
+            )
+            const d = r.ok ? (await r.json() as { ok?: boolean; name?: string; rid?: number; attrs?: Record<string, unknown> }) : null
+            if (d?.ok && d.attrs && typeof d.rid === 'number' && Number.isFinite(d.rid)) {
+              const feat: Feature = {
+                type: 'Feature',
+                id: d.rid,
+                properties: { ...d.attrs, __rid: d.rid },
+                geometry: { type: 'Point', coordinates: [dlon, dlat] },
+              }
+              mapSel.applyLayerSelection(
+                { layerId: deckRawId, layerName: d.name ?? layerName, rids: [d.rid], totalCount: 1, previewFeatures: [feat], renderer: 'deck' },
+                { combineMode, replaceAll: combineMode === 'new' },
+              )
+              setBottomLayerId(deckRawId)
+              setBottomDrawerOpen(true)
+              return
+            }
+          } catch { /* ignore */ }
+        }
+      }
+      const cachedFC = dataCache.current[deckRawId]
+      if (cachedFC) {
+        const kind = deckRawKind ?? (geojsonKindOf(cachedFC) as 'point' | 'line' | 'polygon')
+        const subArr = kind === 'polygon' ? rawPolygonData(cachedFC) : kind === 'line' ? rawLineData(cachedFC) : rawPointData(cachedFC)
+        const hitFeat = subArr[deckHit.index]
+        if (hitFeat) {
+          const origIdx = cachedFC.features.indexOf(hitFeat as Feature)
+          const rowIdx = origIdx >= 0 ? origIdx : deckHit.index
+          mapSel.applyLayerSelection(
+            { layerId: deckRawId, layerName, rowIndices: [rowIdx], totalCount: 1, previewFeatures: [hitFeat as Feature], renderer: 'deck' },
+            { combineMode, replaceAll: combineMode === 'new' },
+          )
+          setBottomLayerId(deckRawId)
+          setBottomDrawerOpen(true)
+          return
+        }
+      }
+    }
+
+    // 2) MapLibre 渲染层拾取（仅限用户数据层，过滤底图矢量要素、聚合圈与高亮层）
+    const resolveLayerAndRow = (f: MapGeoJSONFeature): { layerId: string; rowIndex: number } | null => {
+      if (f.properties?.cluster_id != null || isSelectionLayerId(f.layer.id)) return null
+      const propLayer = typeof f.properties?.[RENDER_LAYER_KEY] === 'string' ? (f.properties[RENDER_LAYER_KEY] as string) : null
+      const srcLayer = f.source === 'data'
+        ? 'dataset'
+        : (typeof f.source === 'string' && f.source.startsWith('gis-') && !f.source.endsWith('-hex') && !f.source.endsWith('-chart')
+          ? f.source.slice(4)
+          : null)
+      const layerId = propLayer ?? srcLayer
+      if (!layerId || !layerMap.has(layerId)) return null
+      const propRow = f.properties?.[RENDER_ROW_KEY]
+      const rowIndex = typeof propRow === 'number'
+        ? propRow
+        : (typeof f.id === 'number' ? f.id : null)
+      if (rowIndex == null || !Number.isInteger(rowIndex) || rowIndex < 0) return null
+      return { layerId, rowIndex }
+    }
+
+    let hits = map.queryRenderedFeatures(e.point)
+    let matched: { layerId: string; rowIndex: number } | null = null
+    for (const h of hits) {
+      const m = resolveLayerAndRow(h)
+      if (m) { matched = m; break }
+    }
+    if (!matched) {
+      const tol = PICK_TOLERANCE_PX
+      hits = map.queryRenderedFeatures([[e.point.x - tol, e.point.y - tol], [e.point.x + tol, e.point.y + tol]])
+      for (const h of hits) {
+        const m = resolveLayerAndRow(h)
+        if (m) { matched = m; break }
+      }
+    }
+
+    if (!matched) {
+      if (combineMode === 'new') {
+        mapSel.clearSelection({ resetMode: false })
+      }
+      return
+    }
+
+    const { layerId, rowIndex } = matched
+    const summary = layerMap.get(layerId)
+    const layerName = summary?.name ?? layerId
+    const fullFeat = dataCache.current[layerId]?.features[rowIndex]
+    if (fullFeat) {
+      const tagged: Feature = { ...fullFeat, id: rowIndex, properties: { ...(fullFeat.properties ?? {}), __i: rowIndex } }
+      mapSel.applyLayerSelection(
+        { layerId, layerName, rowIndices: [rowIndex], totalCount: 1, previewFeatures: [tagged], renderer: summary?.renderer ?? 'maplibre' },
+        { combineMode, replaceAll: combineMode === 'new' },
+      )
+      setBottomLayerId(layerId)
+      setBottomDrawerOpen(true)
+      return
+    }
+
+    // 轻量渲染层（renderCache）：先高亮几何，再按行取完整属性回填底部表
+    const lightFeat = renderCache.current[layerId]?.features[rowIndex]
+    let preview: Feature | null = lightFeat ? { ...lightFeat, id: rowIndex } : null
+    try {
+      const r = await fetch(sessionUrl(sessionRef.current, `/webgis/layer-row?id=${encodeURIComponent(layerId)}&row=${rowIndex}`), { cache: 'no-store' })
+      const d = r.ok ? (await r.json() as { ok?: boolean; attrs?: Record<string, unknown> }) : null
+      if (d?.ok && d.attrs && lightFeat) {
+        preview = { type: 'Feature', id: rowIndex, geometry: lightFeat.geometry, properties: { ...d.attrs, __i: rowIndex } }
+      }
+    } catch { /* 保留几何预览 */ }
+    mapSel.applyLayerSelection(
+      {
+        layerId,
+        layerName,
+        rowIndices: [rowIndex],
+        totalCount: 1,
+        ...(preview ? { previewFeatures: [preview] } : {}),
+        renderer: summary?.renderer ?? 'maplibre',
+      },
+      { combineMode, replaceAll: combineMode === 'new' },
+    )
+    setBottomLayerId(layerId)
+    setBottomDrawerOpen(true)
+  }
+
+  const handlePointSelectRef = useRef(handlePointSelect)
+  handlePointSelectRef.current = handlePointSelect
+
+  /** 空间选择：拉框（四边形）与套索（自由多边形）松手后触发，兼容普通缓存层 + 轻量层 + DuckDB 未物化大层。 */
+  const handleSpatialDragEnd = async (result: SpatialDragResult): Promise<void> => {
+    const map = mapRef.current
+    if (!map) return
+    const visibleLayers = lastLayersRef.current.filter((l) => l.visible)
+    if (visibleLayers.length === 0) return
+
+    // 将地图当前坐标系下的选择多边形统一归一到 WGS-84
+    const wgsPoly: Polygon = isGcj02Ref.current
+      ? (transformGeoJsonCoords(
+          { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: result.mapPolygon }] },
+          gcj02ToWgs84,
+        ).features[0]?.geometry as Polygon)
+      : result.mapPolygon
+    const wgsPolyFeature: Feature<Polygon> = { type: 'Feature', properties: {}, geometry: wgsPoly }
+    const queryBbox = computeSelectionBbox({ type: 'FeatureCollection', features: [wgsPolyFeature] })
+
+    const clientUpdates: LayerSelection[] = []
+    const serverLayerIds: string[] = []
+    const layerMap = new Map(visibleLayers.map((l) => [l.id, l]))
+
+    // 1) 若为非聚合 MapLibre 缓存层，可借助 queryRenderedFeatures(screenBbox) 预筛候选下标
+    const renderedByLayer = new Map<string, Set<number>>()
+    if (result.kind === 'box' || result.kind === 'lasso') {
+      const rendered = map.queryRenderedFeatures(result.screenBbox)
+      for (const f of rendered) {
+        if (f.properties?.cluster_id != null || isSelectionLayerId(f.layer.id)) continue
+        const propLayer = typeof f.properties?.[RENDER_LAYER_KEY] === 'string' ? (f.properties[RENDER_LAYER_KEY] as string) : null
+        const srcLayer = f.source === 'data'
+          ? 'dataset'
+          : (typeof f.source === 'string' && f.source.startsWith('gis-') && !f.source.endsWith('-hex') && !f.source.endsWith('-chart')
+            ? f.source.slice(4)
+            : null)
+        const lid = propLayer ?? srcLayer
+        if (!lid || !layerMap.has(lid)) continue
+        const propRow = f.properties?.[RENDER_ROW_KEY]
+        const rowIdx = typeof propRow === 'number' ? propRow : (typeof f.id === 'number' ? f.id : null)
+        if (rowIdx == null || !Number.isInteger(rowIdx) || rowIdx < 0) continue
+        let set = renderedByLayer.get(lid)
+        if (!set) { set = new Set<number>(); renderedByLayer.set(lid, set) }
+        set.add(rowIdx)
+      }
+    }
+
+    const bboxOverlaps = (a: [number, number, number, number], b: [number, number, number, number]): boolean =>
+      !(a[2] < b[0] || a[0] > b[2] || a[3] < b[1] || a[1] > b[3])
+
+    for (const l of visibleLayers) {
+      const cachedFc = dataCache.current[l.id]
+      // 未物化 DuckDB 大图层或仅在 renderCache（无客户端属性）的轻量图层：交给后端 /webgis/select-spatial 查全量并带完整属性
+      if (l.materialized === false || !cachedFc) {
+        serverLayerIds.push(l.id)
+        continue
+      }
+
+      const feats = cachedFc.features
+      const matchedIndices: number[] = []
+      const previews: Feature[] = []
+      const useRenderedPrefilter = l.renderer !== 'deck' && !l.cluster && (l.mode ?? 'points') === 'points'
+      const candIndices = useRenderedPrefilter ? [...(renderedByLayer.get(l.id) ?? [])] : null
+
+      const testIndex = (idx: number): void => {
+        const feat = feats[idx]
+        if (!feat?.geometry) return
+        if (queryBbox && !candIndices) {
+          const fb = computeSelectionBbox({ type: 'FeatureCollection', features: [feat] })
+          if (fb && !bboxOverlaps(fb, queryBbox)) return
+        }
+        let hit = false
+        if (result.kind === 'box' && useRenderedPrefilter) {
+          hit = true
+        } else {
+          try { hit = booleanIntersects(feat, wgsPolyFeature) } catch { hit = false }
+        }
+        if (hit) {
+          matchedIndices.push(idx)
+          if (previews.length < 2000) {
+            previews.push({ ...feat, id: idx, properties: { ...(feat.properties ?? {}), __i: idx } })
+          }
+        }
+      }
+
+      if (candIndices) {
+        candIndices.sort((a, b) => a - b)
+        for (const idx of candIndices) testIndex(idx)
+      } else {
+        for (let idx = 0; idx < feats.length; idx++) testIndex(idx)
+      }
+
+      if (matchedIndices.length > 0 || result.combineMode === 'new') {
+        clientUpdates.push({
+          layerId: l.id,
+          layerName: l.name,
+          rowIndices: matchedIndices,
+          totalCount: matchedIndices.length,
+          previewFeatures: previews,
+          renderer: l.renderer ?? 'maplibre',
+        })
+      }
+    }
+
+    // 2) 后端查询未物化 DuckDB 大图层与轻量层
+    let serverResults: Array<{
+      layerId: string
+      layerName: string
+      rids?: number[]
+      rowIndices?: number[]
+      serverSelectionId?: string
+      totalCount: number
+      previewFeatures?: Feature[]
+    }> = []
+    if (serverLayerIds.length > 0) {
+      try {
+        const currentSelections: Record<string, { rids?: number[]; rowIndices?: number[]; serverSelectionId?: string }> = {}
+        for (const lid of serverLayerIds) {
+          const cur = mapSel.selectionRef.current.byLayer[lid]
+          if (cur) {
+            currentSelections[lid] = {
+              ...(cur.rids ? { rids: cur.rids } : {}),
+              ...(cur.rowIndices ? { rowIndices: cur.rowIndices } : {}),
+              ...(cur.serverSelectionId ? { serverSelectionId: cur.serverSelectionId } : {}),
+            }
+          }
+        }
+        const res = await fetch(sessionUrl(sessionRef.current, '/webgis/select-spatial'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            layerIds: serverLayerIds,
+            geometry: wgsPoly,
+            mode: result.combineMode,
+            currentSelections,
+          }),
+        })
+        const body = res.ok ? (await res.json() as { ok?: boolean; results?: typeof serverResults }) : null
+        if (body?.ok && Array.isArray(body.results)) {
+          serverResults = body.results
+        }
+      } catch (err) {
+        console.warn('[MapView] 空间选择后端查询失败', err)
+      }
+    }
+
+    // 3) 统一合并写入多图层选中态
+    if (result.combineMode === 'new') {
+      // 先清空再写入本次全部可见图层命中结果
+      const combined: LayerSelection[] = [...clientUpdates]
+      for (const sr of serverResults) {
+        const summary = layerMap.get(sr.layerId)
+        combined.push({
+          layerId: sr.layerId,
+          layerName: sr.layerName || summary?.name || sr.layerId,
+          ...(sr.rowIndices ? { rowIndices: sr.rowIndices } : {}),
+          ...(sr.rids ? { rids: sr.rids } : {}),
+          ...(sr.serverSelectionId ? { serverSelectionId: sr.serverSelectionId } : {}),
+          totalCount: sr.totalCount,
+          ...(sr.previewFeatures ? { previewFeatures: sr.previewFeatures } : {}),
+          renderer: summary?.renderer ?? 'maplibre',
+        })
+      }
+      mapSel.applyBatchSelection(combined, 'new')
+    } else {
+      if (clientUpdates.length > 0) {
+        mapSel.applyBatchSelection(clientUpdates, result.combineMode)
+      }
+      for (const sr of serverResults) {
+        const summary = layerMap.get(sr.layerId)
+        mapSel.applyLayerSelection(
+          {
+            layerId: sr.layerId,
+            layerName: sr.layerName || summary?.name || sr.layerId,
+            ...(sr.rowIndices ? { rowIndices: sr.rowIndices } : {}),
+            ...(sr.rids ? { rids: sr.rids } : {}),
+            ...(sr.serverSelectionId ? { serverSelectionId: sr.serverSelectionId } : {}),
+            totalCount: sr.totalCount,
+            ...(sr.previewFeatures ? { previewFeatures: sr.previewFeatures } : {}),
+            renderer: summary?.renderer ?? 'maplibre',
+          },
+          { combineMode: result.combineMode, alreadyCombined: true },
+        )
+      }
+    }
+
+    const firstHit = [...clientUpdates, ...serverResults].find((x) => x.totalCount > 0)
+    if (firstHit) {
+      setBottomLayerId(firstHit.layerId)
+      setBottomDrawerOpen(true)
+    }
+  }
+
+  /** 模式切换（与测距工具严格互斥）。 */
+  const handleModeChange = (next: MapInteractionMode): void => {
+    if (next !== 'pan') {
+      if (measure.measuring) measure.toggle()
+      popupRef.current?.remove()
+      popupRef.current = null
+      markerRef.current?.remove()
+      markerRef.current = null
+    }
+    mapSel.setMode(next)
+  }
+
+  /** 清空所有图层的选中要素并恢复默认平移，同时清理后端大表选择令牌与底部浮窗。 */
+  const handleClearSelection = (): void => {
+    mapSel.clearSelection({
+      resetMode: true,
+      onClearTokens: (serverSelectionIds) => {
+        void fetch(sessionUrl(sessionRef.current, '/webgis/select-clear'), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ serverSelectionIds }),
+        }).catch(() => {})
+      },
+    })
+    setBottomDrawerOpen(false)
+    const m = mapRef.current
+    if (m) {
+      try { clearMapSelection(m) } catch { /* 忽略 */ }
+    }
+    deckRef.current?.clearSelection()
+  }
+
+  /** 缩放到选中要素（可限定单个图层，缺省缩放至全部选中要素）。 */
+  const handleZoomToSelection = (onlyLayerId?: string): void => {
+    const map = mapRef.current
+    if (!map) return
+    const feats: Feature[] = []
+    for (const sel of Object.values(mapSel.selectionRef.current.byLayer)) {
+      if (onlyLayerId && sel.layerId !== onlyLayerId) continue
+      if (sel.rowIndices && sel.rowIndices.length > 0) {
+        const src = dataCache.current[sel.layerId] ?? renderCache.current[sel.layerId]
+        if (src) {
+          for (const idx of sel.rowIndices) {
+            const f = src.features[idx]
+            if (f?.geometry) feats.push(f)
+          }
+          continue
+        }
+      }
+      if (sel.previewFeatures) {
+        for (const f of sel.previewFeatures) {
+          if (f?.geometry) feats.push(f)
+        }
+      }
+    }
+    if (feats.length === 0) return
+    const fc: FeatureCollection = { type: 'FeatureCollection', features: feats }
+    const displayed = isGcj02Ref.current ? transformGeoJsonCoords(fc, wgs84ToGcj02) : fc
+    fitToGeoJSON(map, displayed)
+  }
+
+  /** 点击底部属性表某一行：定位到该要素。 */
+  const handleZoomToFeature = (_layerId: string, feature: Feature): void => {
+    const map = mapRef.current
+    if (!map || !feature?.geometry) return
+    const fc: FeatureCollection = { type: 'FeatureCollection', features: [feature] }
+    const displayed = isGcj02Ref.current ? transformGeoJsonCoords(fc, wgs84ToGcj02) : fc
+    fitToGeoJSON(map, displayed)
+  }
+
+  /** 按属性选择应用成功：更新选中态并自动打开底部属性表展示结果。 */
+  const handleAttrSelectApplied = (res: SelectByAttrResult): void => {
+    const summary = lastLayersRef.current.find((l) => l.id === res.layerId)
+    mapSel.applyLayerSelection(
+      {
+        layerId: res.layerId,
+        layerName: res.layerName,
+        ...(res.rowIndices ? { rowIndices: res.rowIndices } : {}),
+        ...(res.rids ? { rids: res.rids } : {}),
+        ...(res.serverSelectionId ? { serverSelectionId: res.serverSelectionId } : {}),
+        totalCount: res.totalCount,
+        ...(res.previewFeatures ? { previewFeatures: res.previewFeatures } : {}),
+        renderer: summary?.renderer ?? 'maplibre',
+      },
+      { combineMode: res.selectionType, alreadyCombined: true },
+    )
+    setBottomLayerId(res.layerId)
+    setBottomDrawerOpen(true)
+  }
+
+  /** 导出要素完成：预填 `所选空间要素已导出：{图层名}_export.geojson` 到对话输入框，提示并立刻刷新图层列表。 */
+  const handleFeaturesExported = (files: ExportedFeatureFile[]): void => {
+    if (files.length === 0) return
+    const names = files.map((f) => f.fileName).join('、')
+    const msg = `所选空间要素已导出：${names}`
+    prefillComposerDraft(sessionRef.current, msg)
+    showFileEntryToast('ok', `${msg}（已作为新图层加载）`, 5000)
+    // 立即触发一次轮询，使新导出的 GeoJSON 图层马上呈现在地图与图层面板中
+    pollFpRef.current = ''
+    void pollNowRef.current?.()
+  }
 
   // 轮询状态：数据集 + 导航意图
   useEffect(() => {
@@ -661,7 +1632,14 @@ export function MapView({
       const geojson = (await res.json()) as FeatureCollection
       // 缓存进 dataCache（始终存纯净 WGS-84）：dataset 切底图或切 plane/hex 时按当前 CRS 动态投影
       dataCache.current.dataset = geojson
-      const displayed = isGcj02Ref.current ? transformGeoJsonCoords(geojson, wgs84ToGcj02) : geojson
+      const projected = isGcj02Ref.current ? transformGeoJsonCoords(geojson, wgs84ToGcj02) : geojson
+      const displayed: FeatureCollection = {
+        ...projected,
+        features: projected.features.map((f, idx) => ({
+          ...f,
+          properties: { ...(f.properties ?? {}), [RENDER_ROW_KEY]: idx, [RENDER_LAYER_KEY]: 'dataset' },
+        })),
+      }
       const source = map.getSource('data') as GeoJSONSource | undefined
       if (source) source.setData(displayed)
       if (fit) fitToGeoJSON(map, displayed)
@@ -686,6 +1664,7 @@ export function MapView({
       overlaysRef, deckRef, mapRef, sessionRef,
       ensureDeck: ensureDeckForMap,
       restoreMeasure: () => measure.restoreIfActive(),
+      restoreSelection: () => syncSelectionHighlightRef.current(),
       loadDataset,
       lastLayersRef,
       isGcj02Ref,
@@ -747,14 +1726,58 @@ export function MapView({
         // 长时间挂机时每 1s 轮询只做一次 JSON 序列化比较，不再触发 syncLayers/重渲染/重复请求处理，
         // 内存与 CPU 几乎零开销；SSE `sync` 消息只在状态真变化时才推，那时 fp 才会变。
         const services = st.tiandituServices ?? { vector: true, imagery: true }
-        const fp = JSON.stringify({ b: st.baseTileUrl, tk: st.tiandituKey, ts: services, ds: st.dataset, nav: st.navigate, cap: st.capture, ls: st.layers })
+        const bmFp = st.basemap ? { seq: st.basemap.seq, id: st.basemap.id, src: st.basemap.source } : null
+        const t3Keys = st.tile3dKeys ?? { cesiumIonToken: '', googleMapsApiKey: '' }
+        const fp = JSON.stringify({
+          b: st.baseTileUrl,
+          tk: st.tiandituKey,
+          ts: services,
+          t3k: t3Keys,
+          hp: st.htmlPanesSeq ?? 0,
+          bm: bmFp,
+          ds: st.dataset,
+          nav: st.navigate,
+          cap: st.capture,
+          ls: st.layers,
+          lg: st.layerGroups ?? [],
+          lc: st.layerClipboard ?? null,
+        })
         if (fp === pollFpRef.current) return
         pollFpRef.current = fp
+        // 同步 3D Tiles 密钥与 HTML 分屏窗格列表
+        tile3dKeysRef.current = t3Keys
+        tile3dRef.current?.setKeys(t3Keys)
+        if (Array.isArray(st.htmlPanes)) {
+          iframePanesStore.syncFromServer(st.htmlPanes, st.htmlPanesSeq ?? 0, st.htmlPaneFocusId ?? null)
+        }
         // 密钥 / 服务选择变更（插件配置改动）→ 切换器可用性重渲染。
         setTiandituKey((prev) => (prev === stTiandituKeyRef.current ? prev : stTiandituKeyRef.current))
         setTiandituServices((prev) => (
           prev.vector === services.vector && prev.imagery === services.imagery ? prev : services
         ))
+        // 提前同步最新图层列表到 lastLayersRef：若下方切换工程底图触发异步 style.load → rebuildAfterStyleLoad，
+        // 能立刻拿到本轮新图层列表而不会误用旧图层重建。
+        if (st.layers) lastLayersRef.current = st.layers
+        // 新打开的 DuckMap 首次拉到状态时，锁定并应用当前激活的基础底图方案（第 1 项可用服务作为初始底图）。
+        if (!schemeAppliedRef.current && st.basemapScheme && Array.isArray(st.basemapScheme.maps) && st.basemapScheme.maps.length > 0) {
+          schemeAppliedRef.current = true
+          const sMaps = st.basemapScheme.maps
+          setSchemeInfo({ id: st.basemapScheme.id, maps: sMaps })
+          const hasProjectBm = Boolean(st.basemap && st.basemap.source === 'project' && st.basemap.seq > lastProjectBasemapSeqRef.current)
+          if (!hasProjectBm) {
+            const firstUsable = sMaps.find((m) => !needsTiandituKey(m) || Boolean(stTiandituKeyRef.current)) ?? sMaps[0]!
+            if (firstUsable && firstUsable.id !== baseMapRef.current.id) {
+              await applyBasemapDefRef.current(firstUsable, { syncToServer: false, compensateCamera: true })
+            }
+          }
+        }
+        // 工程底图自动还原：必须严格在 loadDataset / syncLayers / flyTo(navigate) 之前切换并更新 isGcj02Ref，
+        // 避免图层与镜头先按旧坐标系落位导致偏差。
+        if (st.basemap && st.basemap.source === 'project' && st.basemap.seq > lastProjectBasemapSeqRef.current) {
+          lastProjectBasemapSeqRef.current = st.basemap.seq
+          const targetDef = resolveProjectBasemapDef(st.basemap, stTiandituKeyRef.current)
+          await applyBasemapDefRef.current(targetDef, { syncToServer: false, compensateCamera: false })
+        }
         // 仅默认底图才跟随 host 的 baseTileUrl 换瓦片；用户选了别的底图（Esri 影像/矢量样式）不被顶掉。
         if (baseMapRef.current.id === 'default') {
           const baseSource = map.getSource('base') as RasterTileSource | undefined
@@ -802,32 +1825,37 @@ export function MapView({
         }
         if (st.layers) {
           await syncLayers(map, st.layers)
+          // 按需加载与同步 Tile3DLayer（仅存在 tile3d 图层时才拉取 assets/tile3d.js）
+          const hasTile3D = st.layers.some((l) => l.mode === 'tile3d')
+          if (hasTile3D) {
+            const ctrl = await ensureTile3DForMap(map)
+            ctrl?.setKeys(tile3dKeysRef.current)
+            ctrl?.sync(st.layers)
+            if (isGcj02Ref.current && !warnedTile3dGcjRef.current) {
+              warnedTile3dGcjRef.current = true
+              showFileEntryToast('ok', tRef.current('tile3d.gcj02Warn'), 6500)
+            }
+          } else if (tile3dRef.current) {
+            tile3dRef.current.sync([])
+          }
           lastLayersRef.current = st.layers
           setLayers(st.layers)
         }
+        if (Array.isArray(st.layerGroups)) setLayerGroups(st.layerGroups)
+        if (st.layerClipboard) setLayerClipboard(st.layerClipboard)
 
-        // 叠加地图服务轮询（~3s 节流）：变化时同步光栅叠加层。
-        if (!lastServicesFetch.current || Date.now() - lastServicesFetch.current > 3000) {
-          lastServicesFetch.current = Date.now()
-          fetch(sessionUrl(sessionRef.current, '/webgis/services'), { cache: 'no-store' })
-            .then((r) => (r.ok ? r.json() : null))
-            .then((data: { services?: OverlayService[] } | null) => {
-              if (!data?.services) return
-              overlaysRef.current = data.services
-              syncOverlays(map, data.services)
-            })
-            .catch(() => {})
-        }
+        // 叠加地图服务已并入「在线地图服务 → 自定义」，不再对所有地图全局常驻叠加（按需走「添加 ▸ 在线服务」）。
 
-        // 蜂窝热力图需俯视才见柱高：有可见蜂窝层 → 自动俯仰 60°；全关后恢复平视。
+        // 蜂窝热力图需俯视才见柱高：有可见蜂窝层 → 自动俯仰 60°；有可见 3D Tiles 时保留用户/三维视角不强制归零。
         // 用 map.isMoving() 守卫，不打断 navigate / fitBounds 等飞行。
         const anyHexVisible = st.layers.some(
           (l) => l.visible && (l.mode ?? 'points') === 'hex' && l.geometryTypes.some((t) => t.includes('Point')),
         )
+        const anyTile3DVisible = st.layers.some((l) => l.visible && l.mode === 'tile3d')
         if (!map.isMoving()) {
           const pitch = map.getPitch()
           if (anyHexVisible && pitch !== 60) map.setPitch(60, { duration: 500 })
-          else if (!anyHexVisible && pitch !== 0) map.setPitch(0, { duration: 500 })
+          else if (!anyHexVisible && !anyTile3DVisible && pitch !== 0) map.setPitch(0, { duration: 500 })
         }
 
         if (st.navigate && st.navigate.id !== lastNavigateId.current) {
@@ -881,10 +1909,12 @@ export function MapView({
       if (document.visibilityState === 'visible') void poll()
     }
     document.addEventListener('visibilitychange', onVisible)
+    pollNowRef.current = poll
     const timer = setInterval(poll, 1000)
     poll()
     return () => {
       cancelled = true
+      pollNowRef.current = null
       clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisible)
       eventSource?.close()
@@ -933,93 +1963,116 @@ export function MapView({
     }
   }
 
+  const hasIframePanel = iframeSnap.panes.length > 0 || iframeSnap.panelOpen
+  const hasIframeDock = hasIframePanel && !iframeSnap.collapsed
+  const mapViewClass = `${styles.mapView} ${
+    iframeSnap.dock === 'bottom' ? styles.mapViewSplitBottom : styles.mapViewSplitRight
+  }`
+
   return (
-    <div className={styles.mapView}>
+    <div className={mapViewClass}>
+      <div className={styles.mapStage}>
       <div ref={containerRef} className={styles.mapViewCanvas} />
-      <div className={styles.mapBottomLeft}>
-        <button
-          type="button"
-          className={`${styles.measureBtn}${measure.measuring ? ` ${styles.measureBtnActive}` : ''}`}
-          title={t('measure.titleHint')}
-          onClick={measure.toggle}
-        >
-          {t('measure.title')}
-        </button>
+      <div
+        className={styles.mapBottomLeft}
+        style={bottomDrawerOpen ? { bottom: 248, transition: 'bottom 0.16s ease' } : { transition: 'bottom 0.16s ease' }}
+      >
         <BasemapSwitcher
           baseMap={baseMap}
+          maps={schemeInfo.maps}
+          schemeId={schemeInfo.id}
           tiandituKey={tiandituKey}
           tiandituServices={tiandituServices}
           defaultCustom={hostBaseTileUrl !== '' && !/autonavi\.com|amap\.com/i.test(hostBaseTileUrl)}
           onSwitch={async (def) => {
-            const map = mapRef.current
-            const prevGcj = isGcj02Ref.current
-            const nextGcj = isGcj02Basemap(def, stBaseTileUrlRef.current)
-            isGcj02Ref.current = nextGcj
-            ;(window as unknown as Record<string, unknown>).__webgisBasemapCrs = nextGcj ? 'GCJ02' : 'WGS84'
-            setBaseMap(def)
-            if (map) {
-              // 跨坐标系切换底图（如高德 GCJ-02 ↔ 天地图/OpenFreeMap WGS-84）时，同步补偿相机中心与已缓存图层，保证画面地物严丝合缝！
-              if (prevGcj !== nextGcj) {
-                const c = map.getCenter()
-                const [ncLng, ncLat] = nextGcj ? wgs84ToGcj02(c.lng, c.lat) : gcj02ToWgs84(c.lng, c.lat)
-                map.jumpTo({ center: [ncLng, ncLat] })
-              }
-              await applyBaseMap(map, def, [stBaseTileUrlRef.current || AMAP_VEC_TILES], stTiandituKeyRef.current)
-              if (prevGcj !== nextGcj) {
-                const dsFc = dataCache.current.dataset
-                const dataSrc = map.getSource('data') as GeoJSONSource | undefined
-                if (dsFc && dataSrc) {
-                  dataSrc.setData(nextGcj ? transformGeoJsonCoords(dsFc, wgs84ToGcj02) : dsFc)
-                }
-                await layerSyncRef.current?.syncLayers(map, lastLayersRef.current, false)
-              }
-            }
+            await applyBasemapDef(def, { syncToServer: true, compensateCamera: true })
           }}
           t={t}
         />
       </div>
+      <SelectionToolbar
+        map={mapInst}
+        sessionId={sessionId}
+        mapWidth={mapSize.w}
+        mapHeight={mapSize.h}
+        mode={mapSel.mode}
+        lastSpatialMode={mapSel.lastSpatialMode}
+        totalSelected={mapSel.selection.totalSelected}
+        measuring={measure.measuring}
+        bottomDrawerOpen={bottomDrawerOpen}
+        t={t}
+        onModeChange={handleModeChange}
+        onSpatialDragEnd={(res) => { void handleSpatialDragEnd(res) }}
+        onOpenAttrSelect={() => {
+          setAttrSelectLayerId(bottomLayerId)
+          setAttrSelectOpen(true)
+        }}
+        onToggleMeasure={() => {
+          if (!measure.measuring) mapSel.setMode('pan')
+          measure.toggle()
+        }}
+        onClearSelection={handleClearSelection}
+        onZoomToSelection={() => handleZoomToSelection()}
+        onToggleBottomDrawer={() => setBottomDrawerOpen((v) => !v)}
+      />
       {(measure.measuring || measure.measureDone) && (
-        <div className={styles.measureReadout} role="status">
-          {measure.measuring && (
-            <div className={styles.measureHint}>
-              {measure.vertexCount() === 0 ? t('measure.hintStart') : t('measure.hintEnd')}
-            </div>
-          )}
-          {measure.measureClosed && measure.vertexCount() >= 3 ? (
-            // 闭合为面：给周长 + 面积
-            <>
-              <div className={styles.measureSegRow}>
-                {t('measure.perimeter')} <b className={styles.measureAmber}>{measure.perimeterText()}</b>
+        mapSize.w > 0 && mapSize.w < 380 && measure.measuring && measure.vertexCount() < 2 ? (
+          <div
+            className={styles.measureReadoutCompact}
+            role="status"
+            title={measure.vertexCount() === 0 ? t('measure.hintStart') : t('measure.hintEnd')}
+            aria-label={measure.vertexCount() === 0 ? t('measure.hintStart') : t('measure.hintEnd')}
+          >
+            i
+          </div>
+        ) : (
+          <div
+            className={styles.measureReadout}
+            role="status"
+            title={measure.measuring ? (measure.vertexCount() === 0 ? t('measure.hintStart') : t('measure.hintEnd')) : undefined}
+          >
+            {measure.measuring && (mapSize.w === 0 || mapSize.w >= 380) && (
+              <div className={styles.measureHint}>
+                {measure.vertexCount() === 0 ? t('measure.hintStart') : t('measure.hintEnd')}
               </div>
-              <div className={styles.measureTotal}>
-                {t('measure.area')} <b>{measure.areaText()}</b>
-              </div>
-            </>
-          ) : (
-            // 开环折线：逐段 + 累计长度（测量中带实时预览段）
-            <>
-              {measure.measureSegs.length > 0 && (
-                <div className={styles.measureSegs}>
-                  {measure.measureSegs.map((m, i) => (
-                    <div key={i} className={styles.measureSegRow}>
-                      {t('measure.seg', { n: i + 1 })} {formatDistance(m)}
-                    </div>
-                  ))}
+            )}
+            {measure.measureClosed && measure.vertexCount() >= 3 ? (
+              // 闭合为面：给周长 + 面积
+              <>
+                <div className={styles.measureSegRow}>
+                  {t('measure.perimeter')} <b className={styles.measureAmber}>{measure.perimeterText()}</b>
                 </div>
-              )}
-              {measure.lengthText() !== '' && (
                 <div className={styles.measureTotal}>
-                  {t('measure.total')} <b>{measure.lengthText()}</b>
-                  <span ref={measure.previewEl} className={styles.measurePreview} />
+                  {t('measure.area')} <b>{measure.areaText()}</b>
                 </div>
-              )}
-            </>
-          )}
-        </div>
+              </>
+            ) : (
+              // 开环折线：逐段 + 累计长度（测量中带实时预览段）
+              <>
+                {measure.measureSegs.length > 0 && (
+                  <div className={styles.measureSegs}>
+                    {measure.measureSegs.map((m, i) => (
+                      <div key={i} className={styles.measureSegRow}>
+                        {t('measure.seg', { n: i + 1 })} {formatDistance(m)}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {measure.lengthText() !== '' && (
+                  <div className={styles.measureTotal}>
+                    {t('measure.total')} <b>{measure.lengthText()}</b>
+                    <span ref={measure.previewEl} className={styles.measurePreview} />
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )
       )}
-      {viewInfo && (viewEditor ? (
+      {viewInfo && (viewEditor || mapSize.w === 0 || mapSize.w >= 420) && (viewEditor ? (
         <div
           className={styles.mapViewportInfo}
+          style={bottomDrawerOpen ? { bottom: 242, transition: 'bottom 0.16s ease' } : { transition: 'bottom 0.16s ease' }}
           onDoubleClick={(e) => e.stopPropagation()}
           onBlur={(e) => {
             // 焦点离开整个状态条才取消；在三个输入框间切换不打断编辑。
@@ -1064,6 +2117,7 @@ export function MapView({
       ) : (
         <div
           className={styles.mapViewportInfo}
+          style={bottomDrawerOpen ? { bottom: 242, transition: 'bottom 0.16s ease' } : { transition: 'bottom 0.16s ease' }}
           title={t('mapinfo.editHint')}
           onDoubleClick={(e) => {
             e.preventDefault()
@@ -1084,15 +2138,107 @@ export function MapView({
       ))}
       <LayerPanel
         layers={layers}
+        layerGroups={layerGroups}
+        layerClipboard={layerClipboard}
+        selectionByLayer={mapSel.selection.byLayer}
+        sessionId={sessionId}
+        sessionCwd={sessionCwd}
+        baseMap={baseMap}
+        isGcj02={isGcj02Ref.current}
+        selectedCount={mapSel.selection.totalSelected}
+        mapWidth={mapSize.w}
+        mapHeight={mapSize.h}
+        t={t}
+        onShowAttributes={(l) => {
+          setBottomLayerId(l.id)
+          setBottomOnlySelected(false)
+          setBottomOpenSeq((n) => n + 1)
+          setBottomDrawerOpen(true)
+        }}
+        onShowStyle={(l) => setRightDrawer({ kind: 'style', layerId: l.id })}
+        onZoomToLayer={handleZoomToLayer}
+        mapRef={mapRef}
+        onDrawingActive={(active) => {
+          drawingActiveRef.current = active
+          if (active) mapSel.setMode('pan')
+        }}
+        onExportMap={() => openExport(null)}
+        onExportFeatures={openExportFeatures}
+        onAskProjectImportMode={onAskProjectImportMode}
+        onZoomToTile3D={handleZoomToTile3D}
+        onRefreshState={() => {
+          pollFpRef.current = ''
+          void pollNowRef.current?.()
+        }}
+      />
+      {tripsSnap && (
+        <TripsPlaybackBar
+          snapshot={tripsSnap}
+          bottomOffsetPx={bottomDrawerOpen ? 250 : 48}
+          compact={mapSize.w > 0 && mapSize.w < 540}
+          t={t}
+          onTogglePlay={() => deckRef.current?.setTripsPlaying(!tripsSnap.playing)}
+          onSeek={(p) => deckRef.current?.setTripsProgress(p)}
+          onCycleSpeed={(m) => deckRef.current?.setTripsSpeedMultiplier(m)}
+          onCycleTrail={(f) => deckRef.current?.setTripsTrailFraction(f)}
+          onToggleBasePath={() => deckRef.current?.setTripsShowBasePath(!tripsSnap.showBasePath)}
+          onToggleLoop={() => deckRef.current?.setTripsLoop(!tripsSnap.loop)}
+        />
+      )}
+      <SelectByAttrModal
+        open={attrSelectOpen}
+        layers={layers}
+        defaultLayerId={attrSelectLayerId}
+        selection={mapSel.selection}
         sessionId={sessionId}
         t={t}
-        onShowAttributes={setAttrLayer}
-        mapRef={mapRef}
-        onDrawingActive={(active) => { drawingActiveRef.current = active }}
-        onExportMap={() => openExport(null)}
-        onAskProjectImportMode={onAskProjectImportMode}
+        onClose={() => setAttrSelectOpen(false)}
+        onApplied={handleAttrSelectApplied}
       />
-      {attrLayer && <AttributeDrawer layer={attrLayer} sessionId={sessionId} t={t} onClose={() => setAttrLayer(null)} />}
+      <SelectionBottomDrawer
+        open={bottomDrawerOpen}
+        layers={layers}
+        selection={mapSel.selection}
+        activeLayerId={bottomLayerId}
+        initialOnlySelected={bottomOnlySelected}
+        openRequestSeq={bottomOpenSeq}
+        onActiveLayerChange={setBottomLayerId}
+        getCachedFeatures={(lid) => dataCache.current[lid]?.features ?? null}
+        sessionId={sessionId}
+        t={t}
+        onClose={() => setBottomDrawerOpen(false)}
+        onOpenAttrSelect={(lid) => {
+          setAttrSelectLayerId(lid)
+          setAttrSelectOpen(true)
+        }}
+        onZoomToSelection={handleZoomToSelection}
+        onZoomToFeature={handleZoomToFeature}
+        onOpenExportFeatures={openExportFeatures}
+        onClearSelection={handleClearSelection}
+      />
+      {ExportFeaturesDialogComp && (
+        <ExportFeaturesDialogComp
+          open={exportFeaturesOpen}
+          selection={mapSel.selection}
+          layers={layers}
+          sessionId={sessionId}
+          clientCwd={sessionCwd}
+          t={t}
+          onClose={() => setExportFeaturesOpen(false)}
+          onExported={handleFeaturesExported}
+        />
+      )}
+      {rightDrawer?.kind === 'style' && activeDrawerLayer && (
+        <StyleDrawer
+          layer={activeDrawerLayer}
+          sessionId={sessionId}
+          t={t}
+          onClose={() => setRightDrawer(null)}
+          onOptimisticStyle={handleOptimisticStyle}
+          onOptimisticThematic={handleOptimisticThematic}
+          onOptimisticChart={handleOptimisticChart}
+        />
+      )}
       {ExportDialogComp && (
         <ExportDialogComp
           open={exportOpen}
@@ -1112,6 +2258,13 @@ export function MapView({
             )
           }}
         />
+      )}
+      {!hasIframeDock && hasIframePanel && (
+        <IframePanesDock sessionId={sessionId} sessionCwd={sessionCwd} t={t} />
+      )}
+      </div>
+      {hasIframeDock && (
+        <IframePanesDock sessionId={sessionId} sessionCwd={sessionCwd} t={t} />
       )}
     </div>
   )

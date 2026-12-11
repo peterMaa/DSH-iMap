@@ -133,7 +133,7 @@ export const COMMON = ''
  */
 export const ISOLATED_NOTE = '计算在独立任务中执行：大图层不会卡住对话；超时会自动停止且不产生半成品图层。'
 
-/** 展示方式中文名。points/plane/hex=maplibre 原生；arc/trips/wall/radial=deck.gl 出图。 */
+/** 展示方式中文名。points/plane/hex=maplibre 原生；arc/trips/wall/radial/tile3d=deck.gl 出图。 */
 export const MODE_LABEL: Record<DisplayMode, string> = {
   points: '原始点',
   plane: '平面热力图',
@@ -142,6 +142,8 @@ export const MODE_LABEL: Record<DisplayMode, string> = {
   trips: '轨迹图',
   wall: '围墙图',
   radial: '辐射图',
+  tile3d: '3D 瓦片',
+  raster: '栅格服务',
 }
 /** 切换展示方式后要带给模型的提醒——让模型主动告知用户还有其他展示方式可选。 */
 export const REMINDER = '请提醒用户：该图层还有其他展示方式（原始点 / 平面热力图 / 蜂窝热力图 / 弧线图 / 轨迹图 / 围墙图 / 辐射图），可随时要求我切换（如"切成轨迹图"）。'
@@ -155,6 +157,8 @@ export const MODE_GEOMETRY: Record<DisplayMode, string[] | null> = {
   trips: ['LineString'],
   wall: ['Polygon'],
   radial: ['Point'],
+  tile3d: ['3DTiles'],
+  raster: ['Raster'],
 }
 
 /** 共享的展示方式切换：校验几何兼容性后原地改 mode / modeParams，不 bump rev。返回错误消息或 null。 */

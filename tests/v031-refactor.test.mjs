@@ -1,0 +1,374 @@
+// V-0.3.1 架构重构单测：在线地图服务目录与迁移、基础底图方案（1~10 校验/只读默认方案/排序解析）、
+// 多数据库源校验与 DuckDB 文件只读连接/列表示例表/转图层、多媒体面板类型检测与停用态白名单。
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DuckDBInstance } from '@duckdb/node-api'
+
+import {
+  BUILTIN_MAP_SERVICES,
+  buildFullServiceCatalog,
+  migrateOverlayToCustomServices,
+  sampleTileUrlForTest,
+  validateCustomMapService,
+} from '../lib/map-services-catalog.js'
+import {
+  DEFAULT_SCHEME_ID,
+  MAX_SCHEME_SERVICES,
+  defaultBasemapScheme,
+  emptyBasemapSchemesState,
+  parseBasemapSchemes,
+  removeBasemapScheme,
+  resolveActiveSchemeBaseMaps,
+  setActiveBasemapScheme,
+  upsertBasemapScheme,
+  validateBasemapSchemeInput,
+} from '../lib/basemap-schemes.js'
+import {
+  readBasemapSchemes,
+  readCustomMapServices,
+  writeBasemapSchemes,
+} from '../lib/map-resources-io.js'
+import {
+  emptyDataSourcesStore,
+  parseDataSourcesStore,
+  pickDefaultGeometryColumn,
+  removeDataSource,
+  setDefaultDataSource,
+  upsertDataSource,
+  validateDataSourceInput,
+} from '../lib/datasources.js'
+import { createDataSourcesManager } from '../lib/datasources-manager.js'
+import { makeResultLayer } from '../lib/geo-processing.js'
+import { detectPaneMediaKind } from '../lib/html-panes.js'
+import { detectClientMediaKind } from '../lib/client/html-panes-store.js'
+import { isWebgisRouteBlocked, setPluginEnabled } from '../lib/enabled.js'
+
+test('在线地图服务目录：内置 8 服务 + 自定义校验 + 旧叠加服务幂等迁移并留备份', async () => {
+  assert.ok(BUILTIN_MAP_SERVICES.length >= 8)
+  assert.ok(BUILTIN_MAP_SERVICES.some((s) => s.provider === 'esri' && s.id === 'esri-topo'))
+
+  const bad = validateCustomMapService({ name: 'test', kind: 'xyz', url: 'ftp://bad' })
+  assert.equal(bad.ok, false)
+
+  const ok = validateCustomMapService({
+    name: '自建 WMS',
+    kind: 'wms',
+    category: '影像',
+    url: 'https://example.com/wms?BBOX={bbox-epsg-3857}',
+    tileSize: 512,
+  })
+  assert.equal(ok.ok, true)
+  if (ok.ok) {
+    assert.equal(ok.service.category, '影像')
+    assert.equal(ok.service.tileSize, 512)
+  }
+
+  const testUrl = sampleTileUrlForTest('https://t0.tianditu.gov.cn/DataServer?T=vec_w&x={x}&y={y}&l={z}&tk={tk}', 'xyz', 'mykey')
+  assert.ok(testUrl.includes('x=6') && testUrl.includes('y=3') && testUrl.includes('l=3') && testUrl.includes('tk=mykey'))
+
+  // 旧版 webgis-services.json 幂等迁移
+  const dir = mkdtempSync(join(tmpdir(), 'duckmap-v031-svc-'))
+  try {
+    const legacy = join(dir, 'webgis-services.json')
+    const target = join(dir, 'webgis-map-services.json')
+    writeFileSync(legacy, JSON.stringify({
+      services: [
+        { id: 'svc_1', name: '本地影像瓦片', kind: 'xyz', url: 'https://tiles.example.com/{z}/{x}/{y}.png', visible: true },
+      ],
+    }))
+    const first = await readCustomMapServices(target, legacy)
+    assert.equal(first.length, 1)
+    assert.equal(first[0].id, 'svc_1')
+    assert.equal(first[0].category, '影像')
+    assert.equal(existsSync(join(dir, 'webgis-services.bak.json')), true)
+    assert.equal(existsSync(target), true)
+
+    // 再次读取幂等
+    const second = await readCustomMapServices(target, legacy)
+    assert.deepEqual(second, first)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  const migrated = migrateOverlayToCustomServices([
+    { id: 'ov1', name: '路网叠加', kind: 'wmts', url: 'https://a.b/{z}/{x}/{y}.png', visible: false },
+  ])
+  assert.equal(migrated.length, 1)
+  assert.equal(migrated[0].category, '矢量')
+})
+
+test('基础底图方案：默认方案只读、用户方案 1~10 校验、增删改启用与顺序解析', async () => {
+  const def = defaultBasemapScheme()
+  assert.equal(def.id, DEFAULT_SCHEME_ID)
+  assert.equal(def.readonly, true)
+  assert.equal(def.serviceIds.length, 6)
+
+  // 禁止修改默认方案
+  assert.equal(validateBasemapSchemeInput({ id: DEFAULT_SCHEME_ID, name: '改默认', serviceIds: ['default'] }).ok, false)
+  // 禁止空列表
+  assert.equal(validateBasemapSchemeInput({ name: '空方案', serviceIds: [] }).ok, false)
+  // 禁止超过 10 个服务
+  const eleven = Array.from({ length: MAX_SCHEME_SERVICES + 1 }, (_, i) => `s_${i}`)
+  assert.equal(validateBasemapSchemeInput({ name: '超限方案', serviceIds: eleven }).ok, false)
+
+  // 合法方案：顺序严格保留，第 1 项为默认底图
+  const v = validateBasemapSchemeInput({
+    id: 'scheme_field',
+    name: '野外遥感方案',
+    serviceIds: ['esri-imagery', 'default', 'esri-topo'],
+  })
+  assert.equal(v.ok, true)
+  if (!v.ok) return
+
+  let st = emptyBasemapSchemesState()
+  st = upsertBasemapScheme(st, v.scheme)
+  st = setActiveBasemapScheme(st, 'scheme_field')
+  assert.equal(st.activeSchemeId, 'scheme_field')
+
+  const catalog = buildFullServiceCatalog([])
+  const resolved = resolveActiveSchemeBaseMaps(st, catalog)
+  assert.equal(resolved.schemeId, 'scheme_field')
+  assert.deepEqual(resolved.maps.map((m) => m.id), ['esri-imagery', 'default', 'esri-topo'])
+
+  // 磁盘往返
+  const dir = mkdtempSync(join(tmpdir(), 'duckmap-v031-scheme-'))
+  try {
+    const file = join(dir, 'webgis-basemap-schemes.json')
+    await writeBasemapSchemes(st, file)
+    const reloaded = await readBasemapSchemes(file)
+    assert.equal(reloaded.activeSchemeId, 'scheme_field')
+    assert.equal(reloaded.schemes.length, 2)
+    assert.equal(reloaded.schemes[0].id, DEFAULT_SCHEME_ID)
+    assert.equal(reloaded.schemes[0].readonly, true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  // 删除当前激活方案后自动回退到默认方案；尝试删除默认方案被忽略
+  const afterDel = removeBasemapScheme(st, 'scheme_field')
+  assert.equal(afterDel.activeSchemeId, DEFAULT_SCHEME_ID)
+  assert.equal(afterDel.schemes.length, 1)
+  const afterDelDef = removeBasemapScheme(afterDel, DEFAULT_SCHEME_ID)
+  assert.equal(afterDelDef.schemes.length, 1)
+
+  // 损坏 JSON 兜底返回默认方案
+  assert.equal(parseBasemapSchemes('{bad json').activeSchemeId, DEFAULT_SCHEME_ID)
+})
+
+test('多数据库源：校验 + DuckDB 文件只读连接测试 + 列表示例表 + 转地图图层', async () => {
+  const badPg = validateDataSourceInput({ type: 'postgresql', host: '', database: '' })
+  assert.equal(badPg.ok, false)
+
+  const okPg = validateDataSourceInput({
+    id: 'pg_1',
+    type: 'postgresql',
+    name: '本地 PG',
+    host: '127.0.0.1',
+    port: 5432,
+    database: 'gis_demo',
+    user: 'postgres',
+  })
+  assert.equal(okPg.ok, true)
+
+  let dsStore = emptyDataSourcesStore()
+  if (okPg.ok) dsStore = upsertDataSource(dsStore, okPg.source, true)
+  assert.equal(dsStore.defaultSourceId, 'pg_1')
+  assert.equal(parseDataSourcesStore(JSON.stringify(dsStore)).sources.length, 1)
+
+  // 创建临时真实 DuckDB 文件并验证只读测试、表列表与直接上图
+  const dir = mkdtempSync(join(tmpdir(), 'duckmap-v031-duck-'))
+  const duckFile = join(dir, 'cities.duckdb')
+  try {
+    const db = await DuckDBInstance.create(duckFile)
+    const conn = await db.connect()
+    await conn.run('CREATE TABLE cities (id INTEGER, name VARCHAR, lon DOUBLE, lat DOUBLE)')
+    await conn.run("INSERT INTO cities VALUES (1, 'Beijing', 116.4074, 39.9042), (2, 'Shanghai', 121.4737, 31.2304)")
+    await conn.run('CREATE TABLE meta_only (k VARCHAR, v VARCHAR)')
+    await conn.run("INSERT INTO meta_only VALUES ('ver', '1')")
+    conn.closeSync()
+    db.closeSync()
+
+    const fakeCtx = {
+      credentials: {
+        resolve: async () => null,
+        set: async () => {},
+      },
+      logger: { warn: () => {} },
+    }
+    const mgr = createDataSourcesManager({
+      ctx: fakeCtx,
+      storeFile: join(dir, 'webgis-datasources.json'),
+      legacyPostgisFile: join(dir, 'webgis-postgis.json'),
+      getLegacyPostgis: () => ({}),
+    })
+
+    const duckInput = validateDataSourceInput({
+      id: 'duck_cities',
+      type: 'duckdb',
+      name: '城市 DuckDB',
+      filePath: duckFile,
+    })
+    assert.equal(duckInput.ok, true)
+    if (!duckInput.ok) return
+
+    const testRes = await mgr.testDraft(duckInput.source)
+    assert.equal(testRes.ok, true)
+    assert.ok(testRes.message.includes('2'))
+
+    await mgr.saveSource(duckInput.source, { setDefault: true })
+    const views = await mgr.listViews()
+    assert.equal(views.sources.length, 1)
+    assert.equal(views.defaultSourceId, 'duck_cities')
+
+    const listed = await mgr.listTables('duck_cities', true)
+    assert.equal(listed.tables.length, 2)
+    const citiesTbl = listed.tables.find((t) => t.name === 'cities')
+    const metaTbl = listed.tables.find((t) => t.name === 'meta_only')
+    assert.equal(citiesTbl?.hasGeometry, true)
+    assert.equal(metaTbl?.hasGeometry, false)
+
+    const added = await mgr.queryToLayer('duck_cities', 'cities')
+    assert.equal(added.rowCount, 2)
+    assert.equal(added.layer.featureCount, 2)
+    assert.equal(added.layer.geojson.features[0].geometry.type, 'Point')
+
+    // 查询条件（SQL WHERE）过滤与 SQL 注入拦截
+    const filtered = await mgr.queryToLayer('duck_cities', 'cities', { where: "name = 'Beijing'" })
+    assert.equal(filtered.rowCount, 1)
+    assert.equal(filtered.layer.geojson.features[0].properties.name, 'Beijing')
+
+    await assert.rejects(
+      () => mgr.queryToLayer('duck_cities', 'cities', { where: '1=1; DROP TABLE cities' }),
+      /./,
+    )
+    await assert.rejects(
+      () => mgr.queryToLayer('duck_cities', 'cities', { where: "unknown_col = 'x'" }),
+      /未知字段/,
+    )
+
+    // 多几何字段默认优先选择带空间索引的几何列
+    const picked = pickDefaultGeometryColumn([
+      { column: 'raw_geom', type: 'Polygon', srid: 4326 },
+      { column: 'idx_geom', type: 'MultiPolygon', srid: 4326, hasSpatialIndex: true },
+    ])
+    assert.equal(picked?.column, 'idx_geom')
+    const fallbackPicked = pickDefaultGeometryColumn([
+      { column: 'geom_a', type: 'Point', srid: 4326 },
+      { column: 'geom_b', type: 'LineString', srid: 4326 },
+    ])
+    assert.equal(fallbackPicked?.column, 'geom_a')
+
+    const setDef = setDefaultDataSource(dsStore, 'pg_1')
+    assert.equal(removeDataSource(setDef, 'pg_1').sources.length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('网页 HTML / 多媒体面板类型识别与停用态白名单', () => {
+  assert.equal(detectPaneMediaKind('report.html'), 'html')
+  assert.equal(detectPaneMediaKind('map.png'), 'image')
+  assert.equal(detectPaneMediaKind('photo.JPEG'), 'image')
+  assert.equal(detectPaneMediaKind('flythrough.mp4'), 'video')
+  assert.equal(detectClientMediaKind('demo.webp?t=1'), 'image')
+  assert.equal(detectClientMediaKind('demo.mp4'), 'video')
+
+  setPluginEnabled(false)
+  try {
+    assert.equal(isWebgisRouteBlocked('/webgis/map-services'), false)
+    assert.equal(isWebgisRouteBlocked('/webgis/basemap-schemes'), false)
+    assert.equal(isWebgisRouteBlocked('/webgis/datasources'), false)
+    assert.equal(isWebgisRouteBlocked('/webgis/datasources/test'), false)
+    assert.equal(isWebgisRouteBlocked('/webgis/online/add'), true)
+  } finally {
+    setPluginEnabled(true)
+  }
+})
+
+test('大数据库图层渲染策略：preferRenderer=deck、截断标识与点自动聚合', async () => {
+  // 1) preferRenderer='deck' 使大面图层（如 8 万多边形）路由至 deck，有 duckTable 时进一步走 Arrow
+  const polyFc = {
+    type: 'FeatureCollection',
+    features: [
+      {
+        type: 'Feature',
+        properties: { id: 1 },
+        geometry: { type: 'Polygon', coordinates: [[[116, 39], [116.1, 39], [116.1, 39.1], [116, 39.1], [116, 39]]] },
+      },
+    ],
+  }
+  const deckGeoLayer = makeResultLayer({
+    id: 'big_poly_geo',
+    name: 'big_poly_geo',
+    geojson: polyFc,
+    source: 'postgis',
+    totalCount: 80_000,
+    preferRenderer: 'deck',
+  })
+  assert.equal(deckGeoLayer.renderer, 'deck')
+  assert.equal(deckGeoLayer.dataFormat, 'geojson')
+
+  const deckArrowLayer = makeResultLayer({
+    id: 'big_poly_arrow',
+    name: 'big_poly_arrow',
+    geojson: polyFc,
+    source: 'postgis',
+    totalCount: 80_000,
+    duckTable: 't_mock',
+    duckGeom: { column: 'geom', format: 'geometry', sourceCrs: null },
+    preferRenderer: 'deck',
+  })
+  assert.equal(deckArrowLayer.renderer, 'deck')
+  assert.equal(deckArrowLayer.dataFormat, 'arrow')
+
+  // 2) DuckDB 数据源：超 maxLoad 返回 truncated=true；点要素超 askFrom 自动开启聚合
+  const dir = mkdtempSync(join(tmpdir(), 'duckmap-db-big-'))
+  try {
+    const dbPath = join(dir, 'pts.duckdb')
+    const db = await DuckDBInstance.create(dbPath)
+    const conn = await db.connect()
+    try {
+      await conn.run('CREATE TABLE pts (id INTEGER, lon DOUBLE, lat DOUBLE)')
+      await conn.run(
+        'INSERT INTO pts VALUES (1,116.1,39.1),(2,116.2,39.2),(3,116.3,39.3),(4,116.4,39.4),(5,116.5,39.5),(6,116.6,39.6),(7,116.7,39.7),(8,116.8,39.8)',
+      )
+    } finally {
+      conn.closeSync()
+      db.closeSync()
+    }
+
+    const fakeCtx = {
+      credentials: { resolve: async () => null, set: async () => {} },
+      logger: { warn: () => {} },
+    }
+    const mgr = createDataSourcesManager({
+      ctx: fakeCtx,
+      storeFile: join(dir, 'webgis-datasources.json'),
+      legacyPostgisFile: join(dir, 'webgis-postgis.json'),
+      getLegacyPostgis: () => ({}),
+    })
+    await mgr.saveSource({
+      id: 'duck_trunc',
+      type: 'duckdb',
+      name: 'Truncated',
+      filePath: dbPath,
+      cluster: { askFrom: 3, autoClusterFrom: 100, maxLoad: 5 },
+    })
+    const res = await mgr.queryToLayer('duck_trunc', 'pts')
+    assert.equal(res.rowCount, 5)
+    assert.equal(res.truncated, true)
+    assert.equal(res.cluster, true)
+    assert.equal(res.layer.cluster, true)
+
+    // WHERE 过滤到 2 行（<= askFrom 且 <= maxLoad）：不截断、不聚合
+    const resSmall = await mgr.queryToLayer('duck_trunc', 'pts', { where: 'id <= 2' })
+    assert.equal(resSmall.rowCount, 2)
+    assert.equal(resSmall.truncated, undefined)
+    assert.equal(resSmall.cluster, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

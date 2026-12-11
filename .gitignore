@@ -5,6 +5,7 @@ node_modules/
 lib/
 assets/*.js
 assets/*.css
+assets/*.wasm
 assets/maplibre-gl-csp-worker.js
 assets/earcut-worker.min.js
 

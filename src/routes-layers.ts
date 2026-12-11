@@ -3,39 +3,191 @@
  * 拆分自 src/index.ts 的 HTTP 路由大 handler；行为零变化。
  */
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
-import { dirname, isAbsolute, resolve as resolvePath } from 'node:path'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import {
-  download, exportName, json, jsonError, MAX_IMPORT_BODY, MAX_IMPORT_BYTES,
+  download, exportName, headerString, json, jsonError, MAX_IMPORT_BODY, MAX_IMPORT_BYTES,
   MAX_LAYER_ACTION_BODY, notFound, readBody,
 } from './http-utils.js'
 import { toCsv, toGeoJSON, toShpZip } from './geo-export.js'
 import { stripBom } from './text-utils.js'
-import { loadCsvTextAsync, loadDataset, loadXlsxBuffer, parseShapefileBuffer } from './dataset-load.js'
+import { loadCsvTextAsync, loadDataset, loadXlsxBuffer, parseShapefileBuffer, tryParseDeckTripsJson } from './dataset-load.js'
 import { makeResultLayer, normalizeFC } from './geo-processing.js'
 import { moveLayerTo } from './layer-order.js'
+import { normalizeHexColor, sanitizeChartSymbol, sanitizeVisualStyle } from './map-style-presets.js'
+import { buildThematic, type ClassifyMethod } from './thematic.js'
 import { ingestBigGeojson, type IngestBigResult } from './duckdb-tools.js'
 import {
   applyRgisProjectToState,
-  buildSessionReferencePrompt, isRgisFileName, parseRgisProject, serializeRgisProject,
-  type RgisImportMode,
+  buildRgisBasemapMeta, buildSessionReferencePrompt, isRgisFileName, isRgisZipBuffer, parseRgisProject,
+  saveRgisProjectToWorkspace, serializeRgisProject,
+  type RgisBasemapMeta, type RgisImportMode,
 } from './rgis-project.js'
 import { readServices } from './webgis-services-io.js'
+import { addTile3DLayerToState, isTileset3DJson } from './tile3d.js'
+import { readSessionTitleSafe, resolveSessionWorkDir, resolveSessionWorkDirDetailed } from './host-workdir.js'
+import {
+  copyLayerToClipboard,
+  getLayerClipboardSummary,
+  inspectLayerMetadata,
+  pasteLayerFromClipboard,
+} from './layer-clipboard.js'
 import type { AutoGeometryMode } from './amap-geocode.js'
-import type { FeatureCollection } from 'geojson'
+import type { Feature, FeatureCollection } from 'geojson'
 import type { GeoJson } from './session-state.js'
 import type { RouteApi, RouteHandler } from './route-shared.js'
+
+let layerGroupSeq = 0
+
+function sanitizeExportFileBase(raw: string, fallback: string): string {
+  const cleaned = raw.trim().replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/\.(geojson|json|csv|zip|shp)$/i, '')
+  return (cleaned || fallback).slice(0, 80)
+}
 
 export const handleLayerAction: RouteHandler = (req, res, _url, _pathname, _sessionId, state, api) => {
   // 图层面板操作（toggle/set-visible/remove）：语义与 webgis_* 工具一致，visible 原地改不 bump rev。
   return void (async () => {
     try {
       const raw = await readBody(req, MAX_LAYER_ACTION_BODY)
-      const data = JSON.parse(raw) as { id?: unknown; action?: unknown; visible?: unknown; toIndex?: unknown }
+      const data = JSON.parse(raw) as {
+        id?: unknown
+        action?: unknown
+        visible?: unknown
+        toIndex?: unknown
+        visualStyle?: unknown
+        clearThematic?: unknown
+        thematic?: unknown
+        field?: unknown
+        method?: unknown
+        classes?: unknown
+        ramp?: unknown
+        reversed?: unknown
+        colors?: unknown
+        chartSymbol?: unknown
+        name?: unknown
+        afterLayerId?: unknown
+        groupId?: unknown
+        collapsed?: unknown
+        opacity?: unknown
+        zOffset?: unknown
+        pointSize?: unknown
+      }
       const id = typeof data.id === 'string' ? data.id : ''
       const action = typeof data.action === 'string' ? data.action : ''
+
+      // ---- 无需目标单图层 ID 的动作（全局粘贴 & 分组管理） ----
+      if (action === 'paste') {
+        const afterId = typeof data.afterLayerId === 'string' && data.afterLayerId ? data.afterLayerId : (id || undefined)
+        const pasted = pasteLayerFromClipboard(state, afterId)
+        if (!pasted) return void jsonError(res, 400, '剪贴板为空，请先复制图层')
+        return void json(res, {
+          ok: true,
+          layerId: pasted.id,
+          name: pasted.name,
+          message: `已粘贴图层「${pasted.name}」`,
+        })
+      }
+      if (action === 'group-create') {
+        const gName = typeof data.name === 'string' ? data.name.trim().slice(0, 60) : ''
+        if (!gName) return void jsonError(res, 400, '分组名称不能为空')
+        const groupId = `grp_${Date.now().toString(36)}_${++layerGroupSeq}`
+        state.layerGroups = [...state.layerGroups, { id: groupId, name: gName, collapsed: false }]
+        if (id) {
+          const target = state.layers.find((l) => l.id === id)
+          if (target) target.groupId = groupId
+        }
+        return void json(res, { ok: true, groupId, name: gName, message: `已创建分组「${gName}」` })
+      }
+      if (action === 'group-rename') {
+        const gid = typeof data.groupId === 'string' ? data.groupId : ''
+        const gName = typeof data.name === 'string' ? data.name.trim().slice(0, 60) : ''
+        const grp = state.layerGroups.find((g) => g.id === gid)
+        if (!grp) return void jsonError(res, 404, '未找到指定分组')
+        if (!gName) return void jsonError(res, 400, '分组名称不能为空')
+        grp.name = gName
+        return void json(res, { ok: true, groupId: gid, name: gName, message: `分组已重命名为「${gName}」` })
+      }
+      if (action === 'group-toggle-collapse') {
+        const gid = typeof data.groupId === 'string' ? data.groupId : ''
+        const grp = state.layerGroups.find((g) => g.id === gid)
+        if (!grp) return void jsonError(res, 404, '未找到指定分组')
+        grp.collapsed = typeof data.collapsed === 'boolean' ? data.collapsed : !grp.collapsed
+        return void json(res, { ok: true, groupId: gid, collapsed: grp.collapsed })
+      }
+      if (action === 'group-set-visible') {
+        const gid = typeof data.groupId === 'string' ? data.groupId : ''
+        const grp = state.layerGroups.find((g) => g.id === gid)
+        if (!grp) return void jsonError(res, 404, '未找到指定分组')
+        const visible = data.visible === true
+        for (const l of state.layers) {
+          if (l.groupId === gid) l.visible = visible
+        }
+        return void json(res, { ok: true, groupId: gid, visible })
+      }
+      if (action === 'group-ungroup') {
+        const gid = typeof data.groupId === 'string' ? data.groupId : ''
+        state.layerGroups = state.layerGroups.filter((g) => g.id !== gid)
+        for (const l of state.layers) {
+          if (l.groupId === gid) delete l.groupId
+        }
+        return void json(res, { ok: true, groupId: gid, message: '已解散分组' })
+      }
+      if (action === 'group-remove') {
+        const gid = typeof data.groupId === 'string' ? data.groupId : ''
+        state.layerGroups = state.layerGroups.filter((g) => g.id !== gid)
+        const removed = state.layers.filter((l) => l.groupId === gid)
+        for (const l of removed) {
+          api.dropLayerResources(l)
+          if (l.id === 'dataset') state.dataset = null
+        }
+        state.layers = state.layers.filter((l) => l.groupId !== gid)
+        return void json(res, { ok: true, groupId: gid, removedCount: removed.length, message: `已移除分组及 ${removed.length} 个图层` })
+      }
+
       const layer = state.layers.find((l) => l.id === id)
       if (!layer) return void jsonError(res, 404, `图层 ${id} 不存在`)
+      if (action === 'rename') {
+        const nextName = typeof data.name === 'string' ? data.name.trim().slice(0, 120) : ''
+        if (!nextName) return void jsonError(res, 400, '图层名称不能为空')
+        layer.name = nextName
+        if (id === 'dataset' && state.dataset) state.dataset.name = nextName
+        return void json(res, { ok: true, layerId: id, name: nextName, message: `已重命名为「${nextName}」` })
+      }
+      if (action === 'copy') {
+        const clip = copyLayerToClipboard(layer)
+        return void json(res, { ok: true, layerId: id, clipboard: clip, message: `已复制图层「${layer.name}」` })
+      }
+      if (action === 'set-group') {
+        const gid = typeof data.groupId === 'string' && data.groupId.trim() ? data.groupId.trim() : null
+        if (gid && !state.layerGroups.some((g) => g.id === gid)) {
+          return void jsonError(res, 404, '目标分组不存在')
+        }
+        if (gid) layer.groupId = gid
+        else delete layer.groupId
+        return void json(res, { ok: true, layerId: id, groupId: gid })
+      }
+      if (action === 'update-props') {
+        if (layer.mode === 'raster' && layer.raster) {
+          const op = Number(data.opacity)
+          if (Number.isFinite(op)) {
+            layer.raster = { ...layer.raster, opacity: Math.max(0.05, Math.min(1, op)) }
+          }
+          return void json(res, { ok: true, layerId: id, raster: layer.raster })
+        }
+        if (layer.mode === 'tile3d' && layer.tile3d) {
+          const zOff = Number(data.zOffset)
+          const ptSz = Number(data.pointSize)
+          const op = Number(data.opacity)
+          layer.tile3d = {
+            ...layer.tile3d,
+            ...(Number.isFinite(zOff) ? { zOffset: Math.max(-5000, Math.min(5000, zOff)) } : {}),
+            ...(Number.isFinite(ptSz) ? { pointSize: Math.max(0.5, Math.min(24, ptSz)) } : {}),
+            ...(Number.isFinite(op) ? { opacity: Math.max(0.05, Math.min(1, op)) } : {}),
+          }
+          return void json(res, { ok: true, layerId: id, tile3d: layer.tile3d })
+        }
+        return void jsonError(res, 400, '当前图层不支持该属性更新')
+      }
       if (action === 'remove') {
         // 联动释放被移除图层引用的外部资源（DuckDB 内存表 DROP，否则右键删除会漏内存）。
         api.dropLayerResources(layer)
@@ -65,6 +217,98 @@ export const handleLayerAction: RouteHandler = (req, res, _url, _pathname, _sess
           message: `图层 ${id} 已移动到从下往上第 ${state.layers.findIndex((l) => l.id === id) + 1} 层`,
         })
       }
+      if (action === 'set-style') {
+        // 地图样式纯展示变更：原地更新 visualStyle 与兼容字段（color/fillColor/pointStrokeWidth），不 bump rev。
+        if (data.visualStyle === null) {
+          delete layer.visualStyle
+          return void json(res, { ok: true, layerId: id, visualStyle: null, message: `图层 ${id} 已重置为默认样式` })
+        }
+        const style = sanitizeVisualStyle(data.visualStyle, {
+          strokeColor: layer.color,
+          fillColor: layer.fillColor ?? layer.color,
+          strokeWidth: layer.pointStrokeWidth,
+          labelField: layer.visualStyle?.labelField,
+        })
+        if (!style) return void jsonError(res, 400, 'set-style 需要合法的 visualStyle 对象')
+        layer.visualStyle = style
+        layer.color = style.strokeColor
+        layer.fillColor = style.fillColor
+        layer.pointStrokeWidth = style.strokeWidth
+        if (data.clearThematic === true && layer.thematic) {
+          delete layer.thematic
+        }
+        return void json(res, { ok: true, layerId: id, visualStyle: style, message: `图层 ${id} 样式已更新` })
+      }
+      if (action === 'set-thematic') {
+        // 分级色彩（单一符号 ↔ 分级色彩切换、切字段/方法/分类数/色带/反转色带/单级改色），纯展示变更，不 bump rev。
+        if (data.thematic === null) {
+          delete layer.thematic
+          return void json(res, { ok: true, layerId: id, thematic: null, message: `图层 ${id} 已切换回单一符号` })
+        }
+        const field = typeof data.field === 'string' ? data.field.trim() : ''
+        if (!field) return void jsonError(res, 400, '分级色彩需要指定数值字段 field')
+        const rawMethod = typeof data.method === 'string' ? data.method : 'jenks'
+        const method: ClassifyMethod =
+          rawMethod === 'quantile' || rawMethod === 'equal' || rawMethod === 'jenks'
+            ? rawMethod
+            : 'jenks'
+        const rawClasses = typeof data.classes === 'number' && Number.isFinite(data.classes)
+          ? Math.max(2, Math.min(12, Math.round(data.classes)))
+          : 5
+        const ramp = typeof data.ramp === 'string' && data.ramp.trim() ? data.ramp.trim() : 'ylorrd'
+        const reversed = data.reversed === true
+        const customColors = Array.isArray(data.colors)
+          ? data.colors.map((c) => normalizeHexColor(c, '')).filter((c) => c.length === 7)
+          : undefined
+
+        // 快捷路径：仅对当前已分好的某一级/所有级重改填充颜色，保留既有断点免重算 Jenks
+        if (
+          customColors
+          && layer.thematic
+          && layer.thematic.field === field
+          && layer.thematic.method === method
+          && layer.thematic.colors.length === customColors.length
+        ) {
+          layer.thematic = {
+            ...layer.thematic,
+            colors: customColors,
+            ramp,
+            ...(reversed ? { reversed: true } : { reversed: undefined }),
+          }
+          return void json(res, { ok: true, layerId: id, thematic: layer.thematic, message: `图层 ${id} 分级颜色已更新` })
+        }
+
+        const built = buildThematic(layer.geojson, {
+          field,
+          method,
+          classes: rawClasses,
+          ramp,
+          reversed,
+          ...(customColors && customColors.length > 0 ? { colors: customColors } : {}),
+        })
+        if (!built.ok) return void jsonError(res, 400, built.message)
+        // 保留用户选中的连续色带 ID（即使传了 customColors，仍记录基线 ramp 以便 UI 回显）
+        layer.thematic = { ...built.spec, ramp, ...(reversed ? { reversed: true } : {}) }
+        return void json(res, {
+          ok: true,
+          layerId: id,
+          thematic: layer.thematic,
+          counts: built.counts,
+          labels: built.labels,
+          message: `图层 ${id} 已启用分级色彩`,
+        })
+      }
+      if (action === 'set-chart') {
+        // 叠加图表符号（饼形 / 条形），纯展示变更，不 bump rev。
+        if (data.chartSymbol === null) {
+          delete layer.chartSymbol
+          return void json(res, { ok: true, layerId: id, chartSymbol: null, message: `图层 ${id} 已移除图表符号` })
+        }
+        const chart = sanitizeChartSymbol(data.chartSymbol)
+        if (!chart) return void jsonError(res, 400, 'set-chart 需要合法的 chartSymbol 对象')
+        layer.chartSymbol = chart
+        return void json(res, { ok: true, layerId: id, chartSymbol: chart, message: `图层 ${id} 图表符号已更新` })
+      }
       return void jsonError(res, 400, `未知操作 ${action}`)
     } catch (err) {
       return void jsonError(res, 400, err instanceof Error ? err.message : '请求体无效')
@@ -88,8 +332,8 @@ export const handleImport: RouteHandler = (req, res, _url, _pathname, sessionId,
       const cleanName = name.replace(/[\\/:*?"<>|]/g, '_')
       const amapKey = api.effectiveAmap().key
 
-      // RustGIS 工程文件（.rgis / .rgisx / .rgispkg）：还原多图层、专题样式、视野与叠加服务
-      if (isRgisFileName(cleanName)) {
+      // RustGIS 工程文件（.rgis / .rgisx / .rgispkg）或内含 .rgis 的工程压缩包（.zip）：还原多图层、样式与叠加服务
+      if (isRgisFileName(cleanName) || (/\.zip$/i.test(cleanName) && isRgisZipBuffer(buf))) {
         const importMode: RgisImportMode = data.mode === 'merge' ? 'merge' : 'replace'
         const parsed = await parseRgisProject(buf, { amapKey })
         // 若工程来自其它会话，准备好「引用原会话」文本，由客户端填入输入框（不自动发送）。
@@ -117,6 +361,7 @@ export const handleImport: RouteHandler = (req, res, _url, _pathname, sessionId,
       let geojson: GeoJson
       let note = ''
       let sheetSuffix = ''
+      let suggestedMode: 'trips' | undefined
       if (ext === 'zip' || ext === 'shp') {
         geojson = await parseShapefileBuffer(buf, ext)
       } else if (ext === 'xlsx' || ext === 'xls') {
@@ -129,7 +374,15 @@ export const handleImport: RouteHandler = (req, res, _url, _pathname, sessionId,
         geojson = csvRes.geojson
         note = csvRes.note
       } else {
-        geojson = normalizeFC(JSON.parse(stripBom(buf.toString('utf8'))) as never) as unknown as GeoJson
+        const parsedJson = JSON.parse(stripBom(buf.toString('utf8'))) as unknown
+        const tripsFc = tryParseDeckTripsJson(parsedJson)
+        if (tripsFc) {
+          geojson = tripsFc
+          suggestedMode = 'trips'
+          note = 'Deck.gl Trips 轨迹数据'
+        } else {
+          geojson = normalizeFC(parsedJson as never) as unknown as GeoJson
+        }
       }
       const baseName = (cleanName.replace(/\.(zip|shp|csv|xlsx|xls|geojson|json)$/i, '') || 'import') + sheetSuffix
       // >10 万（任何格式：xlsx/zip/shp/csv/geojson）统一灌 DuckDB → arrow + zoom 分级；失败回退纯 geojson。
@@ -140,6 +393,7 @@ export const handleImport: RouteHandler = (req, res, _url, _pathname, sessionId,
         name: baseName,
         geojson: big?.geojson ?? geojson,
         source: 'import',
+        ...(suggestedMode ? { mode: suggestedMode } : {}),
         ...(big
           ? {
               duckTable: big.duckTable,
@@ -180,21 +434,10 @@ async function resolveSessionFilePath(
     return cleaned
   }
   // 尝试从 DSH 会话工作目录解析相对路径
-  const hostCtx = api.ctx as unknown as {
-    agents?: { get?: (id: string) => unknown }
-    workingDirectory?: { ensure?: (agent: unknown, signal?: AbortSignal) => Promise<string> }
-  }
-  if (sessionId && hostCtx.agents?.get && hostCtx.workingDirectory?.ensure) {
-    try {
-      const live = hostCtx.agents.get(sessionId)
-      if (live) {
-        const cwd = await hostCtx.workingDirectory.ensure(live)
-        const candidate = resolvePath(cwd, cleaned)
-        if (existsSync(candidate)) return candidate
-      }
-    } catch {
-      // 回退到进程 cwd
-    }
+  const workDir = await resolveSessionWorkDir(api.ctx, sessionId)
+  if (workDir) {
+    const candidate = resolvePath(workDir, cleaned)
+    if (existsSync(candidate)) return candidate
   }
   const fromCwd = resolvePath(process.cwd(), cleaned)
   if (existsSync(fromCwd)) return fromCwd
@@ -211,14 +454,21 @@ export const handleLoadLocal: RouteHandler = (req, res, _url, _pathname, session
       if (!inputPath) return void jsonError(res, 400, '缺少文件路径 path')
       const resolved = await resolveSessionFilePath(inputPath, sessionId, api)
 
-      // RustGIS 工程文件（.rgis / .rgisx / .rgispkg）：支持宿主机目录内相对路径流式图层
-      if (isRgisFileName(resolved)) {
+      // RustGIS 工程文件（.rgis / .rgisx / .rgispkg）或内含 .rgis 的工程压缩包（.zip）：支持宿主机目录内相对路径流式图层
+      const isZipProject = /\.zip$/i.test(resolved) && isRgisZipBuffer(await readFile(resolved))
+      if (isRgisFileName(resolved) || isZipProject) {
         const importMode: RgisImportMode = data.mode === 'merge' ? 'merge' : 'replace'
         const buf = await readFile(resolved)
         const parsed = await parseRgisProject(buf, {
           baseDir: dirname(resolved),
           amapKey: api.effectiveAmap().key,
         })
+        state.referencePrompt = buildSessionReferencePrompt(
+          parsed.dsh,
+          sessionId,
+          api.seqs.referenceSeq + 1,
+        )
+        if (state.referencePrompt) api.seqs.referenceSeq += 1
         const applied = await applyRgisProjectToState(parsed, state, sessionId, importMode, {
           seqs: api.seqs,
           dropLayerResources: api.dropLayerResources,
@@ -226,7 +476,35 @@ export const handleLoadLocal: RouteHandler = (req, res, _url, _pathname, session
           bumpActivateGis: api.bumpActivateGis,
           ingestBig: ingestBigGeojson,
         })
-        return void json(res, { ok: true, kind: 'project', ...applied })
+        return void json(res, { ok: true, kind: 'project', ...applied, referencePrompt: state.referencePrompt })
+      }
+
+      // 3D Tiles tileset.json：自动签发本地令牌静态目录并作为 Tile3DLayer 加载
+      if (/\.json$/i.test(resolved)) {
+        try {
+          const headText = stripBom(await readFile(resolved, 'utf8'))
+          const parsedJson = JSON.parse(headText) as unknown
+          if (isTileset3DJson(parsedJson)) {
+            const layer = await addTile3DLayerToState(
+              api.ctx,
+              state,
+              sessionId,
+              { provider: 'local', path: resolved },
+              api.effectiveTile3D(),
+            )
+            api.bumpActivateGis(sessionId)
+            return void json(res, {
+              ok: true,
+              layerId: layer.id,
+              name: layer.name,
+              featureCount: 0,
+              bbox: null,
+              message: `已加载 3D Tiles 图层：${layer.name}`,
+            })
+          }
+        } catch {
+          // 非 3D Tiles JSON，交由常规矢量解析
+        }
       }
 
       const geometryMode: AutoGeometryMode =
@@ -246,6 +524,7 @@ export const handleLoadLocal: RouteHandler = (req, res, _url, _pathname, session
         name: baseName,
         geojson: (big?.geojson ?? fc) as unknown as GeoJson,
         source: 'import',
+        ...(ds.suggestedMode ? { mode: ds.suggestedMode } : {}),
         ...(big
           ? {
               duckTable: big.duckTable,
@@ -273,6 +552,108 @@ export const handleLoadLocal: RouteHandler = (req, res, _url, _pathname, session
   })()
 }
 
+export const handleLayerMeta: RouteHandler = (_req, res, url, _pathname, _sessionId, state) => {
+  const id = url.searchParams.get('id') ?? ''
+  const layer = state.layers.find((l) => l.id === id)
+  if (!layer) return void notFound(res, 'unknown gis layer')
+  json(res, { ok: true, meta: inspectLayerMetadata(layer), clipboard: getLayerClipboardSummary() })
+}
+
+/**
+ * POST /webgis/export-layer：单图层导出对话框后端（右键「导出要素...」）。
+ * 支持 GeoJSON / CSV / Shapefile ZIP，可选仅导出选中要素，支持「导出到工作区」或「返回下载内容」。
+ */
+export const handleExportLayer: RouteHandler = (req, res, _url, _pathname, sessionId, state, api) => {
+  return void (async () => {
+    try {
+      const raw = await readBody(req, 2 * 1024 * 1024)
+      const data = JSON.parse(raw) as {
+        id?: unknown
+        format?: unknown
+        fileName?: unknown
+        onlySelected?: unknown
+        rowIndices?: unknown
+        destination?: unknown
+        clientCwd?: unknown
+      }
+      const id = typeof data.id === 'string' ? data.id : ''
+      const layer = state.layers.find((l) => l.id === id)
+      if (!layer) return void jsonError(res, 404, `图层 ${id} 不存在`)
+      if (layer.mode === 'tile3d' || layer.mode === 'raster') {
+        return void jsonError(res, 400, '当前图层不支持要素导出')
+      }
+
+      const format = data.format === 'csv' || data.format === 'shp' ? data.format : 'geojson'
+      const destination = data.destination === 'workspace' ? 'workspace' : 'download'
+      const onlySelected = data.onlySelected === true
+      const rawIndices = Array.isArray(data.rowIndices) ? data.rowIndices : []
+
+      let fc: FeatureCollection = layer.geojson
+      if (onlySelected) {
+        const idxSet = new Set<number>()
+        for (const n of rawIndices) {
+          const i = Number(n)
+          if (Number.isInteger(i) && i >= 0) idxSet.add(i)
+        }
+        const filtered: Feature[] = []
+        const allFeats = layer.geojson.features ?? []
+        for (let i = 0; i < allFeats.length; i++) {
+          if (idxSet.has(i)) filtered.push(allFeats[i]!)
+        }
+        if (filtered.length === 0) {
+          return void jsonError(res, 400, '该图层当前没有可导出的选中要素')
+        }
+        fc = { type: 'FeatureCollection', features: filtered }
+      }
+
+      const ext = format === 'shp' ? 'zip' : format
+      const baseName = sanitizeExportFileBase(
+        typeof data.fileName === 'string' ? data.fileName : '',
+        layer.name || 'layer',
+      )
+      const finalFileName = `${baseName}.${ext}`
+      const payloadBuf: Buffer = format === 'geojson'
+        ? Buffer.from(toGeoJSON(fc), 'utf8')
+        : format === 'csv'
+          ? Buffer.from(toCsv(fc), 'utf8')
+          : Buffer.from(toShpZip(fc, baseName.replace(/[^\x20-\x7e]/g, '_') || 'layer'))
+
+      if (destination === 'workspace') {
+        const clientCwd = typeof data.clientCwd === 'string' ? data.clientCwd.trim() : undefined
+        const workDir = await resolveSessionWorkDir(api.ctx, sessionId, clientCwd)
+        if (!workDir) return void jsonError(res, 400, '未检测到当前会话工作区目录，请改用「下载到本地」')
+        await mkdir(workDir, { recursive: true })
+        const absPath = join(workDir, finalFileName)
+        await writeFile(absPath, payloadBuf)
+        return void json(res, {
+          ok: true,
+          destination: 'workspace',
+          fileName: finalFileName,
+          filePath: absPath,
+          featureCount: fc.features.length,
+          message: `已导出 ${fc.features.length} 个要素至 ${finalFileName}`,
+        })
+      }
+
+      const mime = format === 'geojson'
+        ? 'application/geo+json; charset=utf-8'
+        : format === 'csv'
+          ? 'text/csv; charset=utf-8'
+          : 'application/zip'
+      json(res, {
+        ok: true,
+        destination: 'download',
+        fileName: finalFileName,
+        mime,
+        base64: payloadBuf.toString('base64'),
+        featureCount: fc.features.length,
+      })
+    } catch (err) {
+      jsonError(res, 400, err instanceof Error ? err.message : '导出图层失败')
+    }
+  })()
+}
+
 export const handleExport: RouteHandler = (_req, res, url, _pathname, _sessionId, state) => {
   // 导出图层：format=geojson|csv|shp，附件下载；shp 为 zip 包。
   const id = url.searchParams.get('id') ?? ''
@@ -293,13 +674,41 @@ export const handleExport: RouteHandler = (_req, res, url, _pathname, _sessionId
   }
 }
 
-export const handleProjectExport: RouteHandler = (_req, res, url, _pathname, sessionId, state, api) => {
-  // 一键导出工程：format=auto（默认，>10 万行未物化 DuckDB 大图层自动打包 .rgispkg，否则输出 .rgis）| rgis | rgispkg。
+/** 从请求体/查询参数解析可选的底图规格（经 buildRgisBasemapMeta 规范化并脱敏）。 */
+function parseRequestBasemap(
+  rawBasemap: unknown,
+  rawBasemapId: unknown,
+  baseTileUrl: string | undefined,
+): RgisBasemapMeta | undefined {
+  if (rawBasemap && typeof rawBasemap === 'object' && !Array.isArray(rawBasemap)) {
+    const o = rawBasemap as Record<string, unknown>
+    const id = typeof o.id === 'string' ? o.id.trim() : ''
+    if (id) {
+      const tileSizeRaw = Number(o.tileSize)
+      return buildRgisBasemapMeta({
+        id,
+        ...(typeof o.name === 'string' && o.name.trim() ? { name: o.name.trim() } : {}),
+        ...(o.kind === 'raster' || o.kind === 'style' ? { kind: o.kind } : {}),
+        ...(typeof o.url === 'string' && o.url.trim() ? { url: o.url.trim() } : {}),
+        ...(typeof o.labelUrl === 'string' && o.labelUrl.trim() ? { labelUrl: o.labelUrl.trim() } : {}),
+        ...(o.crs === 'GCJ02' || o.crs === 'WGS84' ? { crs: o.crs } : {}),
+        ...(Number.isInteger(tileSizeRaw) && tileSizeRaw >= 64 && tileSizeRaw <= 1024 ? { tileSize: tileSizeRaw } : {}),
+      }, baseTileUrl)
+    }
+  }
+  if (typeof rawBasemapId === 'string' && rawBasemapId.trim()) {
+    return buildRgisBasemapMeta({ id: rawBasemapId.trim() }, baseTileUrl)
+  }
+  return undefined
+}
+
+export const handleProjectExport: RouteHandler = (req, res, url, _pathname, sessionId, state, api) => {
+  // 导出工程：format=auto（默认，>10 万行未物化 DuckDB 大图层自动打包 .rgispkg，否则 .rgis）| rgis | rgispkg | zip（含 data/ 全图层数据与 .rgis 的便携压缩包）。
   return void (async () => {
     try {
       const rawFmt = url.searchParams.get('format') ?? 'auto'
-      const format: 'auto' | 'rgis' | 'rgispkg' =
-        rawFmt === 'rgis' || rawFmt === 'rgispkg' ? rawFmt : 'auto'
+      const format: 'auto' | 'rgis' | 'rgispkg' | 'zip' =
+        rawFmt === 'rgis' || rawFmt === 'rgispkg' || rawFmt === 'zip' ? rawFmt : 'auto'
       const rawName = (url.searchParams.get('name') ?? '').trim() || 'DuckMap-Project'
       const lng = Number(url.searchParams.get('lng'))
       const lat = Number(url.searchParams.get('lat'))
@@ -307,27 +716,26 @@ export const handleProjectExport: RouteHandler = (_req, res, url, _pathname, ses
       const viewport = Number.isFinite(lng) && Number.isFinite(lat)
         ? { lng, lat, ...(Number.isFinite(zoom) ? { zoom } : {}) }
         : null
+      const baseTileUrl = api.baseTileUrl ?? api.config.baseTileUrl
+      const basemapId = url.searchParams.get('basemapId')?.trim()
+      const reqBasemap = parseRequestBasemap(undefined, basemapId, baseTileUrl)
+      const clientCwd = url.searchParams.get('clientCwd')?.trim() || headerString(req, 'x-webgis-cwd')?.trim()
       const services = await readServices(api.servicesFile).catch(() => [])
+      const workDir = format === 'zip' ? await resolveSessionWorkDir(api.ctx, sessionId, clientCwd) : undefined
       // 会话标题（用于工程元数据/导入时的引用提示）；取不到就留空，回退 session id。
-      let sessionName = ''
-      if (sessionId) {
-        try {
-          const q = (api.ctx as unknown as {
-            sessionQuery?: { readTitle?: (id: string) => Promise<{ title?: unknown } | undefined> }
-          }).sessionQuery
-          const snap = await q?.readTitle?.(sessionId)
-          if (typeof snap?.title === 'string') sessionName = snap.title
-        } catch { /* 标题不可用不影响导出 */ }
-      }
+      const sessionName = await readSessionTitleSafe(api.ctx, sessionId)
       const out = await serializeRgisProject(state, {
         session: sessionId ? { id: sessionId, name: sessionName } : undefined,
         projectName: rawName,
         format,
+        workDir,
         viewport,
         overlayServices: services,
+        basemap: reqBasemap ?? state.basemap,
+        baseTileUrl,
       })
-      if (out.format === 'rgispkg' && out.pkgBytes) {
-        const fn = exportName(out.projectName, 'rgispkg')
+      if ((out.format === 'rgispkg' || out.format === 'zip') && out.pkgBytes) {
+        const fn = exportName(out.projectName, out.format)
         download(res, out.pkgBytes, fn.ascii, fn.utf8enc, 'application/zip')
       } else {
         const fn = exportName(out.projectName, 'rgis')
@@ -335,6 +743,61 @@ export const handleProjectExport: RouteHandler = (_req, res, url, _pathname, ses
       }
     } catch (err) {
       jsonError(res, 500, err instanceof Error ? err.message : '导出工程失败')
+    }
+  })()
+}
+
+export const handleProjectSave: RouteHandler = (req, res, _url, _pathname, sessionId, state, api) => {
+  // 一键保存工程到当前会话用户工作区目录：在工作区下生成 <项目名>_duckmap/{<项目名>.rgis, data/*.geojson}。
+  return void (async () => {
+    try {
+      const raw = await readBody(req, 64 * 1024)
+      const data = JSON.parse(raw || '{}') as {
+        name?: unknown
+        lng?: unknown
+        lat?: unknown
+        zoom?: unknown
+        basemap?: unknown
+        basemapId?: unknown
+        clientCwd?: unknown
+      }
+      const rawName = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : 'DuckMap项目'
+      const lng = typeof data.lng === 'number' ? data.lng : Number.NaN
+      const lat = typeof data.lat === 'number' ? data.lat : Number.NaN
+      const zoom = typeof data.zoom === 'number' ? data.zoom : Number.NaN
+      const viewport = Number.isFinite(lng) && Number.isFinite(lat)
+        ? { lng, lat, ...(Number.isFinite(zoom) ? { zoom } : {}) }
+        : null
+      const clientCwd = (typeof data.clientCwd === 'string' && data.clientCwd.trim() ? data.clientCwd.trim() : undefined)
+        ?? headerString(req, 'x-webgis-cwd')?.trim()
+      const resolved = await resolveSessionWorkDirDetailed(api.ctx, sessionId, clientCwd)
+      if (!resolved) {
+        return void jsonError(
+          res,
+          400,
+          '未检测到当前会话绑定的本地工作区目录，请先在 DSH 左侧点击「添加工作区」后再保存',
+        )
+      }
+      const baseTileUrl = api.baseTileUrl ?? api.config.baseTileUrl
+      const reqBasemap = parseRequestBasemap(data.basemap, data.basemapId, baseTileUrl)
+      const services = await readServices(api.servicesFile).catch(() => [])
+      const sessionName = await readSessionTitleSafe(api.ctx, sessionId)
+      const saved = await saveRgisProjectToWorkspace(state, resolved.dir, {
+        session: sessionId ? { id: sessionId, name: sessionName } : undefined,
+        projectName: rawName,
+        viewport,
+        overlayServices: services,
+        basemap: reqBasemap ?? state.basemap,
+        baseTileUrl,
+      })
+      api.ctx.logger?.info?.(
+        `[webgis] project-save: session=${sessionId ?? 'anon'} workDir=${resolved.dir} workDirSource=${resolved.source} projectDir=${saved.projectDir} rgis=${saved.rgisPath} dataDir=${saved.dataDir} layers=${saved.layerCount}`,
+      )
+      json(res, { ok: true, workDir: resolved.dir, workDirSource: resolved.source, ...saved })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '保存到工作目录失败'
+      api.ctx.logger?.warn?.(`[webgis] project-save failed: session=${sessionId ?? 'anon'} error=${msg}`)
+      jsonError(res, 500, msg)
     }
   })()
 }

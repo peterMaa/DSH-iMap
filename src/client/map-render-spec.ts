@@ -3,9 +3,10 @@
  * supercluster 聚合圆/数字层，以及图层 id/source 命名与「内容形态」签名。
  * 自 MapView.tsx 拆分。
  */
-import type { ExpressionSpecification, FilterSpecification, LayerSpecification } from 'maplibre-gl'
+import type { ExpressionSpecification, FilterSpecification, LayerSpecification, Map as MapLibreMap } from 'maplibre-gl'
 import type { FeatureCollection } from 'geojson'
-import { NO_DATA_COLOR, type DisplayMode, type LayerSummary, type ThematicSpec } from './gis-types.js'
+import { NO_DATA_COLOR, type DisplayMode, type LayerSummary, type LayerVisualStyle, type ThematicSpec } from './gis-types.js'
+import { labelSizePx } from '../map-style-presets.js'
 
 export type RenderKind = 'fill' | 'line' | 'circle'
 
@@ -26,6 +27,8 @@ export interface RenderStyle {
   fillColor?: string
   /** 专题配色：设置后填充色由**字段值**决定，覆盖 fillColor/color。 */
   thematic?: ThematicSpec
+  /** 地图样式面板配置的视觉样式（预设模板 / 色板 / 透明度 / 描边 / 地名）。 */
+  visualStyle?: LayerVisualStyle
 }
 
 /**
@@ -55,28 +58,216 @@ export function thematicPaint(spec: ThematicSpec): unknown {
   return ['case', ['==', ['to-string', get], ''], NO_DATA_COLOR, step]
 }
 
-/** 填充/线条色：有专题配置就用表达式，否则退回单色。 */
+/**
+ * 多要素循环色板 → maplibre 表达式（零额外属性带宽）：
+ * 优先按轻量渲染键 `__i` 取模循环分配颜色，无 `__i` 时退回 GeoJSON `['id']`。
+ */
+export function palettePaint(palette: readonly string[]): unknown {
+  if (palette.length === 0) return '#60a5fa'
+  if (palette.length === 1) return palette[0]!
+  const idxExpr: unknown[] = [
+    '%',
+    ['abs', ['floor', ['to-number', ['coalesce', ['get', RENDER_ROW_KEY], ['id'], 0], 0]]],
+    palette.length,
+  ]
+  const args: unknown[] = ['match', idxExpr]
+  palette.forEach((c, i) => {
+    args.push(i, c)
+  })
+  args.push(palette[0]!)
+  return args
+}
+
+/** 填充色优先级：专题配色 > 多要素循环色板 > visualStyle.fillColor > fillColor > color。 */
 function fillPaintOf(style: RenderStyle): unknown {
-  return style.thematic ? thematicPaint(style.thematic) : (style.fillColor ?? style.color)
+  if (style.thematic) return thematicPaint(style.thematic)
+  const vs = style.visualStyle
+  if (vs?.palette && vs.palette.length > 0) return palettePaint(vs.palette)
+  return vs?.fillColor ?? style.fillColor ?? style.color
+}
+
+/** 线条/描边色：优先 visualStyle.strokeColor，缺省 color。 */
+function strokeColorOf(style: RenderStyle): string {
+  return style.visualStyle?.strokeColor ?? style.color
 }
 
 /** 渲染一个普通要素层；聚合模式下 circle 层带 filter 排除聚合点（!has point_count）。
- *  fill 层填充=fillColor??color、边界=color；circle 层填充=fillColor??color、描边=color。
- *  带 thematic 时填充走数据驱动表达式（见 thematicPaint）。 */
+ *  fill 层填充=fillPaintOf、透明度=visualStyle.fillOpacity(默认0.45)；
+ *  line 层线色/线宽受 visualStyle 控制；circle 层填充与描边均支持 visualStyle。 */
 export function makeRenderLayer(id: string, srcId: string, kind: RenderKind, style: RenderStyle, filter?: FilterSpecification): LayerSpecification {
   const base = filter ? { filter } : {}
+  const vs = style.visualStyle
   if (kind === 'fill') {
-    return { ...base, id, type: 'fill', source: srcId, paint: { 'fill-color': fillPaintOf(style) as never, 'fill-opacity': 0.45, 'fill-outline-color': style.color } }
+    const showBorder = vs ? vs.showBorder : true
+    return {
+      ...base,
+      id,
+      type: 'fill',
+      source: srcId,
+      paint: {
+        'fill-color': fillPaintOf(style) as never,
+        'fill-opacity': vs ? vs.fillOpacity : 0.45,
+        'fill-outline-color': showBorder ? strokeColorOf(style) : 'rgba(0, 0, 0, 0)',
+      },
+    }
   }
   if (kind === 'line') {
-    return { ...base, id, type: 'line', source: srcId, paint: { 'line-color': (style.thematic ? thematicPaint(style.thematic) : style.color) as never, 'line-width': 2 } }
+    const lineColor = style.thematic
+      ? thematicPaint(style.thematic)
+      : vs?.palette && vs.palette.length > 0
+        ? palettePaint(vs.palette)
+        : strokeColorOf(style)
+    return {
+      ...base,
+      id,
+      type: 'line',
+      source: srcId,
+      ...(vs && !vs.showBorder ? { layout: { visibility: 'none' as const } } : {}),
+      paint: {
+        'line-color': lineColor as never,
+        'line-width': vs ? vs.strokeWidth : 2,
+      },
+    }
   }
-  return { ...base, id, type: 'circle', source: srcId, paint: {
-    'circle-color': fillPaintOf(style) as never,
-    'circle-radius': style.pointRadius ?? 2,
-    'circle-stroke-width': style.pointStrokeWidth ?? 1,
-    'circle-stroke-color': style.color,
-  } }
+  return {
+    ...base,
+    id,
+    type: 'circle',
+    source: srcId,
+    paint: {
+      'circle-color': fillPaintOf(style) as never,
+      'circle-opacity': vs ? vs.fillOpacity : 1,
+      'circle-radius': style.pointRadius ?? 2,
+      'circle-stroke-width': vs ? (vs.showBorder ? vs.strokeWidth : 0) : (style.pointStrokeWidth ?? 1),
+      'circle-stroke-color': strokeColorOf(style),
+    },
+  }
+}
+
+/** 面图层外轮廓层：支持 visualStyle 自定义颜色/线宽/边界开关；未配置 visualStyle 时保持原有压暗描边。 */
+export function makeOutlineLayer(id: string, srcId: string, style: RenderStyle, visible = true): LayerSpecification {
+  const vs = style.visualStyle
+  const show = visible && (vs ? vs.showBorder : true)
+  return {
+    id,
+    type: 'line',
+    source: srcId,
+    layout: { visibility: show ? 'visible' : 'none' },
+    paint: {
+      'line-color': vs ? vs.strokeColor : darkenHex(style.fillColor ?? style.color, 0.55),
+      'line-width': vs ? vs.strokeWidth : (style.pointStrokeWidth ?? 1),
+    },
+  }
+}
+
+/** 地名/要素文本标注层（symbol）：中文依赖 MapView 的 localIdeographFontFamily 渲染。 */
+export function makeLabelLayer(
+  id: string,
+  srcId: string,
+  style: RenderStyle,
+  labelField: string,
+  visible = true,
+): LayerSpecification {
+  const vs = style.visualStyle
+  const show = visible && !!vs?.showLabels && !!labelField
+  return {
+    id,
+    type: 'symbol',
+    source: srcId,
+    layout: {
+      visibility: show ? 'visible' : 'none',
+      'text-field': ['to-string', ['coalesce', ['get', labelField], '']],
+      'text-font': ['Noto Sans Regular'],
+      'text-size': labelSizePx(vs?.labelSize),
+      'text-allow-overlap': false,
+      'text-padding': 4,
+      'text-max-width': 10,
+    },
+    paint: {
+      'text-color': vs?.labelColor ?? '#1e293b',
+      'text-halo-color': vs?.labelHaloColor ?? '#ffffff',
+      'text-halo-width': 1.2,
+      'text-halo-blur': 0.5,
+    },
+  }
+}
+
+/**
+ * 乐观 60fps 即时样式应用（供 StyleDrawer 拖动滑块/改色/选预设时直接作用于当前 MapLibre 画布，
+ * 无需等待 180ms 防抖保存与 1s 轮询回显）。
+ */
+export function applyVisualStyleToMap(
+  map: MapLibreMap | null,
+  layerId: string,
+  vs: LayerVisualStyle,
+  opts: { visible?: boolean; thematic?: ThematicSpec; labelField?: string } = {},
+): void {
+  if (!map) return
+  const visible = opts.visible !== false
+  const fillExpr = opts.thematic
+    ? thematicPaint(opts.thematic)
+    : vs.palette && vs.palette.length > 0
+      ? palettePaint(vs.palette)
+      : vs.fillColor
+  const safe = (fn: () => void) => {
+    try { fn() } catch { /* 样式重载期间图层可能暂缺，忽略由 syncLayers 兜底 */ }
+  }
+
+  // 1) 面填充层
+  const fillId = RID(layerId, 'fill')
+  if (map.getLayer(fillId)) {
+    safe(() => {
+      map.setPaintProperty(fillId, 'fill-color', fillExpr as never)
+      map.setPaintProperty(fillId, 'fill-opacity', vs.fillOpacity)
+      map.setPaintProperty(fillId, 'fill-outline-color', vs.showBorder ? vs.strokeColor : 'rgba(0, 0, 0, 0)')
+    })
+  }
+  // 2) 面外轮廓层
+  const outlineId = RID(layerId, 'outline')
+  if (map.getLayer(outlineId)) {
+    safe(() => {
+      map.setLayoutProperty(outlineId, 'visibility', visible && vs.showBorder ? 'visible' : 'none')
+      map.setPaintProperty(outlineId, 'line-color', vs.strokeColor)
+      map.setPaintProperty(outlineId, 'line-width', vs.strokeWidth)
+    })
+  }
+  // 3) 线图层
+  const lineId = RID(layerId, 'line')
+  if (map.getLayer(lineId)) {
+    const lineExpr = opts.thematic
+      ? thematicPaint(opts.thematic)
+      : vs.palette && vs.palette.length > 0
+        ? palettePaint(vs.palette)
+        : vs.strokeColor
+    safe(() => {
+      map.setLayoutProperty(lineId, 'visibility', visible && vs.showBorder ? 'visible' : 'none')
+      map.setPaintProperty(lineId, 'line-color', lineExpr as never)
+      map.setPaintProperty(lineId, 'line-width', vs.strokeWidth)
+    })
+  }
+  // 4) 点图层（含 dataset 的 data-points）
+  const circleIds = layerId === 'dataset' ? ['data-points', RID(layerId, 'circle')] : [RID(layerId, 'circle')]
+  for (const cid of circleIds) {
+    if (!map.getLayer(cid)) continue
+    safe(() => {
+      map.setPaintProperty(cid, 'circle-color', fillExpr as never)
+      map.setPaintProperty(cid, 'circle-opacity', vs.fillOpacity)
+      map.setPaintProperty(cid, 'circle-stroke-width', vs.showBorder ? vs.strokeWidth : 0)
+      map.setPaintProperty(cid, 'circle-stroke-color', vs.strokeColor)
+    })
+  }
+  // 5) 地名标注层（已挂载时直接更新字号/颜色/字段/显隐；尚未挂载由 syncLayers 补建）
+  const labelId = RID(layerId, 'label')
+  if (map.getLayer(labelId)) {
+    const field = opts.labelField ?? vs.labelField
+    safe(() => {
+      map.setLayoutProperty(labelId, 'visibility', visible && vs.showLabels && !!field ? 'visible' : 'none')
+      if (field) map.setLayoutProperty(labelId, 'text-field', ['to-string', ['coalesce', ['get', field], '']])
+      map.setLayoutProperty(labelId, 'text-size', labelSizePx(vs.labelSize))
+      map.setPaintProperty(labelId, 'text-color', vs.labelColor)
+      map.setPaintProperty(labelId, 'text-halo-color', vs.labelHaloColor ?? '#ffffff')
+    })
+  }
 }
 
 /** 简单压暗十六进制色（f 比例 <1 更暗）；非法输入原样返回。供面图层外轮廓与填充色区分（同色时边界不可见）。 */
@@ -236,15 +427,40 @@ export function makeClusterCountLayer(id: string, srcId: string): LayerSpecifica
 
 export const LAYER_KINDS: RenderKind[] = ['fill', 'line', 'circle']
 
-/** 一个图层的全部可能渲染层后缀（普通 fill/line/circle + 聚合 + 平面热力 heat + 蜂窝 hex + 面描边 outline）。 */
-export const ALL_RENDER_SUFFIXES: string[] = [...LAYER_KINDS, 'cluster', 'cluster-count', 'heat', 'hex', 'outline']
+/**
+ * 乐观 60fps 即时专题分级配色更新（供「分级色彩」调整单级填充色/反转色带时立即刷新画布）。
+ */
+export function applyThematicToMap(
+  map: MapLibreMap | null,
+  layerId: string,
+  thematic: ThematicSpec | undefined,
+  fallbackColor: string,
+): void {
+  if (!map) return
+  const expr = thematic ? thematicPaint(thematic) : fallbackColor
+  const safe = (fn: () => void) => {
+    try { fn() } catch { /* ignore */ }
+  }
+  const fillId = RID(layerId, 'fill')
+  if (map.getLayer(fillId)) safe(() => map.setPaintProperty(fillId, 'fill-color', expr as never))
+  const lineId = RID(layerId, 'line')
+  if (map.getLayer(lineId)) safe(() => map.setPaintProperty(lineId, 'line-color', expr as never))
+  const circleIds = layerId === 'dataset' ? ['data-points', RID(layerId, 'circle')] : [RID(layerId, 'circle')]
+  for (const cid of circleIds) {
+    if (map.getLayer(cid)) safe(() => map.setPaintProperty(cid, 'circle-color', expr as never))
+  }
+}
+
+/** 一个图层的全部可能渲染层后缀（普通 fill/line/circle + 聚合 + 平面热力 heat + 蜂窝 hex + 面描边 outline + 地名 label + 图表 chart）。 */
+export const ALL_RENDER_SUFFIXES: string[] = [...LAYER_KINDS, 'cluster', 'cluster-count', 'heat', 'hex', 'outline', 'label', 'chart']
 
 /** 渲染轻量 GeoJSON（/webgis/layer-render）每个要素自带的键：稳定行号（= layer.geojson.features 下标）与所属图层 id。 */
 export const RENDER_ROW_KEY = '__i'
 
 export const RENDER_LAYER_KEY = '__layer'
 
-/** deck.gl 出图的展示方式（弧线/轨迹/围墙/辐射）；这些模式走 deck 注册表渲染，不建 maplibre 层。 */
+/** deck.gl 出图的展示方式（弧线/轨迹/围墙/辐射）；这些模式走 deck 注册表渲染，不建 maplibre 层。
+ *  注意：tile3d 由独立懒 chunk（tile3d.js）渲染，不进入常规 deck 图表管线。 */
 export const DECK_MODES: ReadonlySet<DisplayMode> = new Set(['arc', 'trips', 'wall', 'radial'])
 
 export const SRC = (id: string) => `gis-${id}`
@@ -253,6 +469,9 @@ export const RID = (id: string, kind: string) => `gis-${id}-${kind}`
 
 /** 蜂窝归并结果专用 source（与原图层 source 分开，避免污染 points 数据）。 */
 export const SRC_HEX = (id: string) => `gis-${id}-hex`
+
+/** 叠加图表符号专用点 source（锚定在各要素质心/位置，独立于原几何 source）。 */
+export const SRC_CHART = (id: string) => `gis-${id}-chart`
 
 /** 图层“内容形态”签名：rev 之外的渲染关键属性变化也驱动重建（同 id 换数据集/几何形态/渲染器时兜底）。
  *  若不比较这些，换 dataset 时 rev 都归 0、颜色样式又恰好相同 → 变更判定 miss、旧层残留新数据不拉。 */

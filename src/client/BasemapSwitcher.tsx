@@ -4,15 +4,25 @@ import type { WebgisT } from './webgis-i18n.js'
 import styles from './webgis.module.css'
 
 /**
- * 左下角底图切换器：按钮显示当前底图，点击弹出按「矢量 / 影像」分组的目录。
- * 纯展示组件，切换动作由上层（MapView）执行。
- * 分组标签与名称显示走 t；`src/basemaps.ts` 里的 category/name 数据不动
- * （tests 锁定，且切换按 id 引用）——按 id 映射本地化名称。
- * 需密钥的底图（天地图，URL 含 {tk} 占位）：未配置 tiandituKey 时条目置灰不可点，
- * hover 提示去插件配置里填 key，避免切过去拉一堆 401 瓦片。
+ * 左下角底图切换器：按钮显示当前底图，点击弹出当前生效方案的底图清单。
+ * - 默认方案（schemeId === 'default'）：按「矢量 / 影像」分组展示；
+ * - 用户自定义方案：严格按用户在方案中拖拽编排的顺序展示，并附带「矢量 / 影像」标签；
+ * - 若当前底图来自 .rgis 工程且不在当前方案内，临时置底展示以免丢失当前项指示。
  */
-export function BasemapSwitcher({ baseMap, onSwitch, tiandituKey = '', tiandituServices, defaultCustom = false, t }: {
+export function BasemapSwitcher({
+  baseMap,
+  maps,
+  schemeId = 'default',
+  onSwitch,
+  tiandituKey = '',
+  tiandituServices,
+  defaultCustom = false,
+  t,
+}: {
   baseMap: BaseMapDef
+  /** 当前生效方案解析出的底图列表（缺省回退 BASE_MAPS）。 */
+  maps?: BaseMapDef[]
+  schemeId?: string
   onSwitch: (def: BaseMapDef) => void
   /** 默认项（default）的瓦片被配置成非高德地址时，显示「自定义底图」。 */
   defaultCustom?: boolean
@@ -26,9 +36,14 @@ export function BasemapSwitcher({ baseMap, onSwitch, tiandituKey = '', tiandituS
   const groups = ['矢量', '影像'] as const
   const enabledVector = tiandituServices?.vector ?? true
   const enabledImagery = tiandituServices?.imagery ?? true
-  /** 分组头：category 是数据键，展示走词典。 */
+
+  const sourceMaps = maps && maps.length > 0 ? maps : BASE_MAPS
+  const displayMaps = sourceMaps.some((d) => d.id === baseMap.id)
+    ? sourceMaps
+    : [...sourceMaps, baseMap]
+
   const groupLabel = (g: string): string => (g === '矢量' ? t('basemap.groupVector') : t('basemap.groupImagery'))
-  /** 底图名：中文条目映射到词典，其余原样。 */
+
   const baseName = (d: BaseMapDef): string => (
     d.id === 'default' ? (defaultCustom ? t('basemap.customDefault') : t('basemap.default'))
       : d.id === 'amap-img' ? t('basemap.amapImg')
@@ -38,10 +53,38 @@ export function BasemapSwitcher({ baseMap, onSwitch, tiandituKey = '', tiandituS
               : d.id === 'openfreemap-liberty' ? t('basemap.osmLiberty')
                 : d.name
   )
-  /** 设置页取消勾选的天地图服务不出现在切换器中。 */
+
   const serviceEnabled = (d: BaseMapDef): boolean => (
     d.id !== 'tianditu-vec' || enabledVector
   ) && (d.id !== 'tianditu-img' || enabledImagery)
+
+  const isCustomScheme = schemeId !== 'default'
+
+  const renderItem = (d: BaseMapDef, showTag = false): JSX.Element => {
+    const locked = needsTiandituKey(d) && !tiandituKey
+    return (
+      <button
+        key={d.id}
+        type="button"
+        className={`${styles.baseSwitcherItem}${d.id === baseMap.id ? ` ${styles.baseSwitcherItemActive}` : ''}`}
+        disabled={locked}
+        title={locked ? t('basemap.needTiandituKey') : undefined}
+        onClick={() => {
+          if (locked) return
+          onSwitch(d)
+          setOpen(false)
+        }}
+      >
+        <span>{baseName(d)}{locked ? ' 🔒' : ''}</span>
+        {showTag && (
+          <span className={styles.baseSwitcherTag}>
+            {groupLabel(d.category)}
+          </span>
+        )}
+      </button>
+    )
+  }
+
   return (
     <div className={styles.baseSwitcher}>
       <button
@@ -54,35 +97,20 @@ export function BasemapSwitcher({ baseMap, onSwitch, tiandituKey = '', tiandituS
       </button>
       {open && (
         <div className={styles.baseSwitcherPanel}>
-          {groups.map((g) => {
-            const items = BASE_MAPS.filter((d) => d.category === g && serviceEnabled(d))
-            if (items.length === 0) return null
-            return (
-              <div key={g}>
-                <div className={styles.baseSwitcherGroupLabel}>{groupLabel(g)}</div>
-                {items.map((d) => {
-                  const locked = needsTiandituKey(d) && !tiandituKey
-                  return (
-                    <button
-                      key={d.id}
-                      type="button"
-                      className={`${styles.baseSwitcherItem}${d.id === baseMap.id ? ` ${styles.baseSwitcherItemActive}` : ''}`}
-                      disabled={locked}
-                      title={locked ? t('basemap.needTiandituKey') : undefined}
-                      onClick={() => {
-                        if (locked) return
-                        onSwitch(d)
-                        setOpen(false)
-                      }}
-                    >
-                      {baseName(d)}
-                      {locked ? ` 🔒` : ''}
-                    </button>
-                  )
-                })}
-              </div>
-            )
-          })}
+          {isCustomScheme ? (
+            displayMaps.filter(serviceEnabled).map((d) => renderItem(d, true))
+          ) : (
+            groups.map((g) => {
+              const items = displayMaps.filter((d) => d.category === g && serviceEnabled(d))
+              if (items.length === 0) return null
+              return (
+                <div key={g}>
+                  <div className={styles.baseSwitcherGroupLabel}>{groupLabel(g)}</div>
+                  {items.map((d) => renderItem(d, false))}
+                </div>
+              )
+            })
+          )}
         </div>
       )}
     </div>

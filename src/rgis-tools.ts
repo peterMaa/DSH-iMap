@@ -13,6 +13,7 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import {
   applyRgisProjectToState,
   isRgisFileName,
+  isRgisZipBuffer,
   parseRgisProject,
   RGIS_MAX_BYTES,
   serializeRgisProject,
@@ -22,6 +23,7 @@ import {
 import { ingestBigGeojson } from './duckdb-tools.js'
 import { fetchData } from './http-fetch.js'
 import { readServices } from './webgis-services-io.js'
+import { readSessionTitleSafe, resolveSessionWorkDir } from './host-workdir.js'
 import type { GisLayer } from './geo-processing.js'
 import type { WebgisState } from './session-state.js'
 import { text } from './wait-utils.js'
@@ -30,7 +32,7 @@ export { applyRgisProjectToState, type ApplyRgisDeps, type ApplyRgisResult, type
 
 export interface RgisToolDeps {
   stateFor: (sessionId?: string) => WebgisState
-  seqs: { importSeq: number; navigateSeq: number; referenceSeq: number }
+  seqs: { importSeq: number; navigateSeq: number; referenceSeq: number; basemapSeq?: number }
   dropLayerResources: (layer: GisLayer) => void
   servicesFile: string
   getAmapKey: () => string
@@ -51,21 +53,10 @@ async function resolveWorkspacePath(
     if (mustExist && !existsSync(cleaned)) throw new Error(`文件不存在：${cleaned}`)
     return cleaned
   }
-  const hostCtx = ctx as unknown as {
-    agents?: { get?: (id: string) => unknown }
-    workingDirectory?: { ensure?: (agent: unknown, signal?: AbortSignal) => Promise<string> }
-  }
-  if (sessionId && hostCtx.agents?.get && hostCtx.workingDirectory?.ensure) {
-    try {
-      const live = hostCtx.agents.get(sessionId)
-      if (live) {
-        const cwd = await hostCtx.workingDirectory.ensure(live)
-        const candidate = resolvePath(cwd, cleaned)
-        if (!mustExist || existsSync(candidate)) return candidate
-      }
-    } catch {
-      // 回退到进程 cwd
-    }
+  const workDir = await resolveSessionWorkDir(ctx, sessionId)
+  if (workDir) {
+    const candidate = resolvePath(workDir, cleaned)
+    if (!mustExist || existsSync(candidate)) return candidate
   }
   const fromCwd = resolvePath(process.cwd(), cleaned)
   if (mustExist && !existsSync(fromCwd)) throw new Error(`找不到本地文件：${cleaned}`)
@@ -118,10 +109,10 @@ export function registerRgisProjectTools(ctx: Context, deps: RgisToolDeps): void
           bytes = new Uint8Array(fetched.buffer.buffer, fetched.buffer.byteOffset, fetched.buffer.byteLength)
         } else {
           const resolved = await resolveWorkspacePath(ctx, exec.agent?.id, rawPath, true)
-          if (!isRgisFileName(resolved)) {
-            throw new Error(`不支持的工程扩展名（仅支持 .rgis / .rgisx / .rgispkg）：${resolved}`)
-          }
           const buf = await readFile(resolved)
+          if (!isRgisFileName(resolved) && !(/\.zip$/i.test(resolved) && isRgisZipBuffer(buf))) {
+            throw new Error(`不支持的工程扩展名（仅支持 .rgis / .rgisx / .rgispkg 或工程 .zip）：${resolved}`)
+          }
           bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
           baseDir = dirname(resolved)
         }
@@ -169,7 +160,7 @@ export function registerRgisProjectTools(ctx: Context, deps: RgisToolDeps): void
     parameters: {
       path: { type: 'string', description: '目标保存路径（可省略，默认保存到当前工作目录下 <name>.rgis 或 .rgispkg）' },
       name: { type: 'string', description: '工程名称（缺省用 "DuckMap Project"）' },
-      format: { type: 'string', description: "导出格式：'auto'（默认，大图层自动 .rgispkg）| 'rgis' | 'rgispkg'" },
+      format: { type: 'string', description: "导出格式：'auto'（默认，大图层自动 .rgispkg）| 'rgis' | 'rgispkg' | 'zip'（含 data/ 全图层数据与 .rgis 的便携压缩包）" },
     },
     output: {
       schema: {
@@ -194,25 +185,19 @@ export function registerRgisProjectTools(ctx: Context, deps: RgisToolDeps): void
       try {
         const st = deps.stateFor(exec.agent?.id)
         const services = await readServices(deps.servicesFile).catch(() => [])
-        const reqFmt: 'auto' | 'rgis' | 'rgispkg' =
-          args.format === 'rgis' || args.format === 'rgispkg' ? args.format : 'auto'
+        const reqFmt: 'auto' | 'rgis' | 'rgispkg' | 'zip' =
+          args.format === 'rgis' || args.format === 'rgispkg' || args.format === 'zip' ? args.format : 'auto'
         const name = (typeof args.name === 'string' && args.name.trim()) ? args.name.trim() : 'DuckMap Project'
         // 写入来源会话元数据（保存时间由 serialize 生成；标题取不到则回退 session id）。
         const sessionId = exec.agent?.id
-        let sessionName = ''
-        if (sessionId) {
-          try {
-            const q = (ctx as unknown as {
-              sessionQuery?: { readTitle?: (id: string) => Promise<{ title?: unknown } | undefined> }
-            }).sessionQuery
-            const snap = await q?.readTitle?.(sessionId)
-            if (typeof snap?.title === 'string') sessionName = snap.title
-          } catch { /* 标题不可用不影响导出 */ }
-        }
+        const sessionName = await readSessionTitleSafe(ctx, sessionId)
+        const workDir = reqFmt === 'zip' ? await resolveSessionWorkDir(ctx, sessionId) : undefined
         const serialized = await serializeRgisProject(st, {
           projectName: name,
           format: reqFmt,
+          workDir,
           overlayServices: services,
+          ...(st.basemap ? { basemap: st.basemap } : {}),
           session: sessionId ? { id: sessionId, name: sessionName } : undefined,
         })
 
@@ -222,10 +207,10 @@ export function registerRgisProjectTools(ctx: Context, deps: RgisToolDeps): void
           : `${name.replace(/[\\/:*?"<>|]/g, '_')}.${ext}`
         let outPath = await resolveWorkspacePath(ctx, exec.agent?.id, rawOut, false)
         if (!new RegExp(`\\.${ext}$`, 'i').test(outPath)) {
-          outPath = outPath.replace(/\.(rgis|rgisx|rgispkg)$/i, '') + `.${ext}`
+          outPath = outPath.replace(/\.(rgis|rgisx|rgispkg|zip)$/i, '') + `.${ext}`
         }
         await mkdir(dirname(outPath), { recursive: true })
-        const payload = serialized.format === 'rgispkg' && serialized.pkgBytes
+        const payload = (serialized.format === 'rgispkg' || serialized.format === 'zip') && serialized.pkgBytes
           ? serialized.pkgBytes
           : Buffer.from(serialized.rgisJson, 'utf8')
         await writeFile(outPath, payload)

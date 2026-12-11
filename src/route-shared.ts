@@ -11,8 +11,12 @@ import type { GisLayer } from './geo-processing.js'
 import type { PostgisConfig } from './postgis.js'
 import type { AmapConfig } from './amap-config.js'
 import type { TiandituConfig } from './tianditu-config.js'
+import type { Tile3DConfig } from './tile3d-config.js'
 import type { VisionConfig } from './vision-chain.js'
 import type { WebgisState } from './session-state.js'
+import type { CustomMapService } from './map-services-catalog.js'
+import type { BasemapSchemesState } from './basemap-schemes.js'
+import type { DataSourcesManager } from './datasources-manager.js'
 
 /** 出图/导入/点选/导航的自增序号（路由与工具共用同一对象，保持原递增语义）。 */
 export interface Seqs {
@@ -20,6 +24,7 @@ export interface Seqs {
   importSeq: number
   exportSeq: number
   navigateSeq: number
+  basemapSeq: number
   referenceSeq: number
 }
 
@@ -27,13 +32,20 @@ export interface Seqs {
 export interface RouteApi {
   ctx: Context
   config: Config
+  /** 当前配置的默认底图瓦片模板 URL（等价于 config.baseTileUrl，供工程/底图序列化复用）。 */
+  baseTileUrl: string
   stateFor: (sessionId?: string) => WebgisState
   seqs: Seqs
   db: DbManager
+  datasources: DataSourcesManager
   effectivePostgis: () => PostgisConfig
   effectiveVision: () => VisionConfig | null
   effectiveAmap: () => AmapConfig
   effectiveTianditu: () => TiandituConfig
+  effectiveTile3D: () => Tile3DConfig
+  /** GUI 3D Tiles 密钥配置（Cesium Ion / Google 3D Tiles）。 */
+  tile3dCfg: { get: () => Tile3DConfig | null; set: (cfg: Tile3DConfig) => void }
+  tile3dFile: string
   /** GUI 高德开放平台配置（内存态）：路由读写；effectiveAmap 读取同一变量。 */
   amapCfg: { get: () => AmapConfig | null; set: (cfg: AmapConfig) => void }
   amapFile: string
@@ -51,6 +63,10 @@ export interface RouteApi {
   visionFile: string
   postgisFile: string
   servicesFile: string
+  mapServicesFile: string
+  basemapSchemesFile: string
+  customServicesCache: { get: () => CustomMapService[]; set: (v: CustomMapService[]) => void }
+  basemapSchemesCache: { get: () => BasemapSchemesState; set: (v: BasemapSchemesState) => void }
   postgisPasswordRef: string
   sseClients: Map<string, Set<ServerResponse>>
   sseStateHash: Map<string, string>

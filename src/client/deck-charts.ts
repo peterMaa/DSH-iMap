@@ -1,19 +1,21 @@
 /**
- * deck.gl 出图图层构造：弧线图 / 轨迹图 / 围墙图 / 辐射图。
+ * deck.gl 出图图层构造：弧线图 / 轨迹图（原生 TripsLayer）/ 围墙图 / 辐射图。
  *
- * 仅依赖 @deck.gl/layers + @deck.gl/geo-layers（不拉 aggregation-layers，热力图仍是 maplibre 原生）。
+ * 依赖 @deck.gl/layers + @deck.gl/geo-layers（不拉 aggregation-layers，热力图仍是 maplibre 原生）。
  * 图层由客户端 MapView 在 deck 模式下注册进 deck 注册表，本模块负责把「图层几何 + 出图参数」转成
  * deck Layer 实例（纯配置层，可 Node 直接单测）：
  *
  * - arc    弧线图：LineString 每段首尾点连弧（OD 流向），ArcLayer
- * - trips  轨迹图：LineString 全路径静态显示 + 白色高亮头点逐顶点移动，PathLayer + ScatterplotLayer×2
+ * - trips  轨迹图：@deck.gl/geo-layers 原生 TripsLayer（GPU 渐变发光拖尾），支持归一化时间戳防止
+ *                  float32 精度丢失，并可选叠加半透明全路径静态底线（PathLayer）
  * - wall   围墙图：面要素拉伸成 3D 半透明围栏/AOI 块（deck 9.3.11 无 WallLayer，用 PolygonLayer extruded 等效），
  *                  PolygonLayer
  * - radial 辐射图：点要素绕点画米制半径圆（影响范围），ScatterplotLayer
  *
- * 权重/半径/高度缺省都按图层 bbox 自动推算，用户/AI 可经 modeParams 覆盖（radius/height/width/speed/trail）。
+ * 权重/半径/高度缺省都按图层 bbox 自动推算，用户/AI 可经 modeParams 覆盖（radius/height/width/speed/trail/basePath）。
  */
 import { ArcLayer, PathLayer, PolygonLayer, ScatterplotLayer } from '@deck.gl/layers'
+import { TripsLayer } from '@deck.gl/geo-layers'
 import type { Layer } from '@deck.gl/core'
 import type { Feature, FeatureCollection, LineString, Point, Polygon } from 'geojson'
 
@@ -28,8 +30,48 @@ export interface DeckChartSpec {
   bbox: [number, number, number, number] | null
   color: string
   visible: boolean
-  /** 出图数值参数：radius=辐射半径米、height=围墙高米、width=线宽像素、speed/trail=轨迹动画。 */
+  /** 出图数值参数：radius=辐射半径米、height=围墙高米、width=线宽像素、speed/trail/fadeTrail/basePath=轨迹动画。 */
   params?: Record<string, number>
+}
+
+/** 预处理后的单条轨迹数据（时间戳已归一化为从 0 起的相对值，避免 WebGL float32 精度抖动）。 */
+export interface PreparedTrip {
+  path: [number, number, number][]
+  /** 归一化时间戳：(raw - tMin) / timeScale。 */
+  timestamps: number[]
+  /** 原始时间戳（未平移，用于调试/校验）。 */
+  rawTimestamps: number[]
+  /** 单条轨迹 RGB 颜色（支持 vendor / properties.color 覆盖）。 */
+  color: [number, number, number]
+}
+
+/** 整层轨迹预处理缓存（仅在图层数据/颜色变化时计算一次，rAF 播放期零重建）。 */
+export interface PreparedTripsDataset {
+  trips: PreparedTrip[]
+  /** 原始最小时间戳（合成索引时为 0）。 */
+  tMin: number
+  /** 原始最大时间戳。 */
+  tMax: number
+  /** 时间单位缩放：unix-ms 为 1000（转为秒），其余为 1。 */
+  timeScale: number
+  /** 归一化后的周期总长：max(1, (tMax - tMin) / timeScale)。 */
+  loopLength: number
+  /** 自动识别的时间格式，用于播放条格式化时间读数。 */
+  timeKind: 'unix-ms' | 'unix-s' | 'day-s' | 'relative'
+  /** 是否来自数据自带的真实时间戳。 */
+  hasRealTimestamps: boolean
+}
+
+/** TripsLayer 播放期覆盖参数（来自底部播放控制条或缓存）。 */
+export interface TripsRenderOptions {
+  /** 预计算缓存（避免 rAF 每帧重扫 GeoJSON）。 */
+  prepared?: PreparedTripsDataset
+  /** 拖尾长度（归一化时间单位）；未传则优先取 spec.params.trail，其次 15% loopLength。 */
+  trailLength?: number
+  /** 拖尾占周期比例（0.02~1），在未显式给 trailLength 且未给 params.trail 时生效。 */
+  trailFraction?: number
+  /** 是否叠加半透明全路径静态底线（可选开关）。 */
+  showBasePath?: boolean
 }
 
 /** #rrggbb / #rgb → [r, g, b]；非法输入回退默认橙红 #f97316（与 RESULT_COLORS[0] 一致）。 */
@@ -39,6 +81,31 @@ function hexToRgb(hex: string): [number, number, number] {
   const n = parseInt(full, 16)
   if (!Number.isFinite(n) || full.length !== 6) return [249, 115, 22]
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+
+/** 从属性中提取单条轨迹颜色（支持 hex、RGB 数组、以及 Deck.gl 官方 NYC Taxi 示例 vendor=0/1）。 */
+function tripColorFor(
+  props: Record<string, unknown> | null | undefined,
+  fallbackRgb: [number, number, number],
+): [number, number, number] {
+  if (!props) return fallbackRgb
+  const c = props.color
+  if (typeof c === 'string' && /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(c.trim())) {
+    return hexToRgb(c.trim())
+  }
+  if (Array.isArray(c) && c.length >= 3 && c.slice(0, 3).every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    return [
+      Math.max(0, Math.min(255, Math.round(c[0] as number))),
+      Math.max(0, Math.min(255, Math.round(c[1] as number))),
+      Math.max(0, Math.min(255, Math.round(c[2] as number))),
+    ]
+  }
+  if (props.vendor !== undefined && props.vendor !== null && props.vendor !== '') {
+    const v = Number(props.vendor)
+    if (v === 0) return [253, 128, 93]
+    if (v === 1) return [23, 184, 190]
+  }
+  return fallbackRgb
 }
 
 /** bbox 短边换算成米（局部米制，规避球面经纬度直接取样形变）。 */
@@ -64,10 +131,12 @@ function lineFeatures(fc: FeatureCollection | undefined | null): Feature<LineStr
   for (const f of fc?.features ?? []) {
     if (!f?.geometry) continue
     if (f.geometry.type === 'LineString') {
-      if (f.geometry.coordinates.every((c) => validPos(c))) out.push(f as Feature<LineString>)
+      if (f.geometry.coordinates.length >= 2 && f.geometry.coordinates.every((c) => validPos(c))) {
+        out.push(f as Feature<LineString>)
+      }
     } else if (f.geometry.type === 'MultiLineString') {
       for (const coords of f.geometry.coordinates) {
-        if (coords.every((c) => validPos(c))) {
+        if (coords.length >= 2 && coords.every((c) => validPos(c))) {
           out.push({ ...f, geometry: { type: 'LineString', coordinates: coords } } as Feature<LineString>)
         }
       }
@@ -119,28 +188,148 @@ export function radialRadiusFor(bbox: [number, number, number, number] | null, p
   return Math.max(500, short / 10)
 }
 
-/** 轨迹 loopLength：所有轨迹的最大时间戳（缺时间属性时按顶点索引合成，等价路径长度-1）。 */
-function tripsLoopLength(paths: Array<{ path: [number, number, number][]; timestamps: number[] }>): number {
-  let max = 0
-  for (const p of paths) max = Math.max(max, ...p.timestamps)
-  return max > 0 ? max : 1
-}
-
 /** 轨迹动画相位（0~1，到 1 回绕）：tripsTime 为已流逝时间（秒，可无限增长），speed 为相位每秒增速。
- *  注意：tripsTime 必须在外部「持续累加、不取模」，这里才乘 speed 再取模——否则相位上限会被压成 speed，
- *  头点永远走不到终点就回绕（speed=0.1 时只走 10%）。 */
+ *  注意：tripsTime 必须在外部「持续累加、不取模」，这里才乘 speed 再取模——否则相位上限会被压成 speed。 */
 export function tripsProgress(tripsTime: number, speed = 0.1): number {
-  return (tripsTime * speed) % 1
+  const v = (tripsTime * speed) % 1
+  return v < 0 ? v + 1 : v
 }
 
-/** 从一条线的属性里取逐顶点时间戳：优先 timestamps/time/times 数组，缺省按索引合成。 */
-function tripsOf(f: Feature<LineString>): { path: [number, number, number][]; timestamps: number[] } {
-  const path = f.geometry.coordinates.map((c) => [c[0], c[1], 0] as [number, number, number])
-  const tsProp = f.properties?.timestamps ?? f.properties?.time ?? f.properties?.times
-  const timestamps = Array.isArray(tsProp) && tsProp.length === path.length
-    ? tsProp.map(Number)
-    : path.map((_, i) => i)
-  return { path, timestamps }
+/** 从一条线要素提取原始路径与时间戳（支持 properties.timestamps/time/times、4D 坐标 [lng,lat,alt,t]、缺省按索引合成）。 */
+function extractRawTrip(
+  f: Feature<LineString>,
+  fallbackRgb: [number, number, number],
+): { path: [number, number, number][]; rawTimestamps: number[]; color: [number, number, number]; real: boolean } {
+  const coords = f.geometry.coordinates
+  const path = coords.map((c) => [c[0]!, c[1]!, Number.isFinite(c[2]) ? c[2]! : 0] as [number, number, number])
+  const props = f.properties as Record<string, unknown> | null | undefined
+  const tsProp = props?.timestamps ?? props?.time ?? props?.times
+  let rawTimestamps: number[] | null = null
+  let real = false
+  if (Array.isArray(tsProp) && tsProp.length === path.length) {
+    const nums = tsProp.map((v) => (typeof v === 'string' && /[-:T]/.test(v) ? Date.parse(v) : Number(v)))
+    if (nums.every((n) => Number.isFinite(n))) {
+      rawTimestamps = nums
+      real = true
+    }
+  }
+  if (!rawTimestamps && coords.every((c) => c.length >= 4 && Number.isFinite(c[3]))) {
+    rawTimestamps = coords.map((c) => c[3]!)
+    real = true
+  }
+  if (!rawTimestamps) {
+    rawTimestamps = path.map((_, i) => i)
+  }
+  return {
+    path,
+    rawTimestamps,
+    color: tripColorFor(props, fallbackRgb),
+    real,
+  }
+}
+
+/**
+ * 预处理整层轨迹数据：
+ * 1. 计算全局 tMin/tMax 与时间格式类型；
+ * 2. 将所有时间戳平移并缩放为 `[0, loopLength]` 相对值，规避 WebGL float32 对 Unix 时间戳的精度截断；
+ * 3. 保留原始 tMin/timeScale 供底部播放时间轴准确还原真实时钟读数。
+ */
+export function prepareTripsDataset(
+  fc: FeatureCollection | undefined | null,
+  colorHex: string,
+): PreparedTripsDataset {
+  const fallbackRgb = hexToRgb(colorHex)
+  const lines = lineFeatures(fc)
+  if (lines.length === 0) {
+    return {
+      trips: [],
+      tMin: 0,
+      tMax: 1,
+      timeScale: 1,
+      loopLength: 1,
+      timeKind: 'relative',
+      hasRealTimestamps: false,
+    }
+  }
+
+  const rawList = lines.map((f) => extractRawTrip(f, fallbackRgb))
+  let tMin = Infinity
+  let tMax = -Infinity
+  let hasRealTimestamps = false
+  for (const item of rawList) {
+    if (item.real) hasRealTimestamps = true
+    for (const t of item.rawTimestamps) {
+      if (t < tMin) tMin = t
+      if (t > tMax) tMax = t
+    }
+  }
+  if (!Number.isFinite(tMin) || !Number.isFinite(tMax)) {
+    tMin = 0
+    tMax = 1
+  }
+
+  let timeKind: PreparedTripsDataset['timeKind'] = 'relative'
+  let timeScale = 1
+  if (hasRealTimestamps) {
+    if (tMin >= 1e12) {
+      timeKind = 'unix-ms'
+      timeScale = 1000
+    } else if (tMin >= 1e9) {
+      timeKind = 'unix-s'
+    } else if (tMin >= 0 && tMax <= 86400 * 2 && tMax >= 60) {
+      timeKind = 'day-s'
+    }
+  }
+
+  const span = (tMax - tMin) / timeScale
+  const loopLength = span > 0 ? span : 1
+  // 若数据原本就从 0 开始（或接近 0 且非 Unix 大数），保留原刻度便于外部直觉对齐；大基数则平移到 0 保 float32 精度。
+  const shiftBase = (timeKind === 'unix-ms' || timeKind === 'unix-s' || Math.abs(tMin) > 1e5) ? tMin : 0
+  const effectiveLoop = shiftBase === 0 ? Math.max(1, tMax / timeScale) : loopLength
+
+  const trips: PreparedTrip[] = rawList.map((item) => ({
+    path: item.path,
+    rawTimestamps: item.rawTimestamps,
+    timestamps: item.rawTimestamps.map((t) => (t - shiftBase) / timeScale),
+    color: item.color,
+  }))
+
+  return {
+    trips,
+    tMin: shiftBase,
+    tMax,
+    timeScale,
+    loopLength: effectiveLoop,
+    timeKind,
+    hasRealTimestamps,
+  }
+}
+
+/** 将归一化进度（0~1）格式化为人类可读的时间轴读数（如 05:56 / 16:41 / 08:30:12 / 42%）。 */
+export function formatTripsTimestamp(dataset: PreparedTripsDataset | null | undefined, progress: number): string {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0))
+  if (!dataset || !dataset.hasRealTimestamps) {
+    return `${Math.round(clamped * 100)}%`
+  }
+  const raw = dataset.tMin + clamped * dataset.loopLength * dataset.timeScale
+  const pad2 = (n: number): string => String(Math.floor(n)).padStart(2, '0')
+  if (dataset.timeKind === 'unix-ms' || dataset.timeKind === 'unix-s') {
+    const ms = dataset.timeKind === 'unix-ms' ? raw : raw * 1000
+    const d = new Date(ms)
+    const spanSec = (dataset.tMax - dataset.tMin) / dataset.timeScale
+    if (spanSec > 86400) {
+      return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+    }
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+  }
+  if (dataset.timeKind === 'day-s') {
+    const totalSec = Math.max(0, Math.floor(raw))
+    const hh = Math.floor(totalSec / 3600) % 24
+    const mm = Math.floor((totalSec % 3600) / 60)
+    const ss = totalSec % 60
+    return dataset.loopLength >= 3600 ? `${pad2(hh)}:${pad2(mm)}` : `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`
+  }
+  return `T ${Math.round(raw)}`
 }
 
 // ---- 图层构造 ----
@@ -201,68 +390,67 @@ function makeArcLayer(spec: DeckChartSpec): ArcLayer {
   })
 }
 
-/** 当前时间戳下轨迹头的位置：在路径顶点间按时间插值，与 TripsLayer 的头部同步。 */
-function headPosition(trip: { path: [number, number, number][]; timestamps: number[] }, t: number): [number, number] {
-  const { path, timestamps } = trip
-  if (path.length === 0) return [0, 0]
-  if (t <= timestamps[0]!) return [path[0]![0], path[0]![1]]
-  const last = timestamps.length - 1
-  if (t >= timestamps[last]!) return [path[last]![0], path[last]![1]]
-  for (let i = 0; i < last; i++) {
-    const t0 = timestamps[i]!
-    const t1 = timestamps[i + 1]!
-    if (t >= t0 && t < t1) {
-      const k = (t - t0) / (t1 - t0)
-      const a = path[i]!
-      const b = path[i + 1]!
-      return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]
-    }
-  }
-  return [path[last]![0], path[last]![1]]
-}
-
-/** 轨迹图：整条路径静态显示（PathLayer 输出全 polyline，起点→终点一眼可见），
- *  白色高亮头点从起点缓缓走到终点（ScatterplotLayer 光晕+核心两层）。
- *  头点进度由客户端 rAF 推进（0~1 归一化），currentTime = progress * loopLength（与 getTimestamps 同尺度）。 */
-function makeTripsLayer(spec: DeckChartSpec, progress: number): Layer[] {
+/**
+ * 轨迹图（原生 @deck.gl/geo-layers TripsLayer）：
+ * - 默认按 Deck.gl 官方示例呈现 GPU 渐变发光拖尾（fadeTrail + capRounded + jointRounded）；
+ * - 支持可选叠加半透明全路径静态底线（options.showBasePath 或 spec.params.basePath = 1）；
+ * - progress（0~1）映射为 currentTime = progress * loopLength；传入预计算 dataset 时 rAF 期零重建数组。
+ */
+function makeTripsLayers(
+  spec: DeckChartSpec,
+  progress: number,
+  options?: TripsRenderOptions,
+): Layer[] {
   const [r, g, b] = hexToRgb(spec.color)
-  const trips = lineFeatures(spec.geojson).map(tripsOf)
-  const loopLength = tripsLoopLength(trips)
-  const currentTime = progress * loopLength
-  // 全路径静态连线（不再做拖尾动画）：整条起→终默认就显示，轨迹点只在线上移动。
-  const path = new PathLayer({
-    id: `deck-${spec.id}-trips-path`,
-    data: trips,
+  const dataset = options?.prepared ?? prepareTripsDataset(spec.geojson, spec.color)
+  const clampedProgress = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0))
+  const currentTime = clampedProgress * dataset.loopLength
+  const defaultFraction = options?.trailFraction ?? 0.15
+  const rawTrail = options?.trailLength
+    ?? (spec.params?.trail && spec.params.trail > 0 ? spec.params.trail / dataset.timeScale : undefined)
+    ?? Math.max(0.25, dataset.loopLength * defaultFraction)
+  const trailLength = Math.max(0.05, rawTrail)
+  const fadeTrail = spec.params?.fadeTrail === 0 ? false : true
+  const width = spec.params?.width ?? 3
+  const showBasePath = options?.showBasePath ?? Boolean(spec.params?.basePath)
+
+  const out: Layer[] = []
+  if (showBasePath) {
+    out.push(new PathLayer<PreparedTrip>({
+      id: `deck-${spec.id}-trips-base`,
+      data: dataset.trips,
+      getPath: (d) => d.path,
+      getColor: [r, g, b, 58],
+      widthUnits: 'pixels',
+      getWidth: Math.max(1, width * 0.55),
+      widthMinPixels: 1,
+      capRounded: true,
+      jointRounded: true,
+      visible: spec.visible,
+      pickable: false,
+    }))
+  }
+
+  out.push(new TripsLayer<PreparedTrip>({
+    id: `deck-${spec.id}-trips`,
+    data: dataset.trips,
     getPath: (d) => d.path,
-    getColor: [r, g, b, 200],
+    getTimestamps: (d) => d.timestamps,
+    getColor: (d) => d.color,
+    currentTime,
+    trailLength,
+    fadeTrail,
     widthUnits: 'pixels',
-    getWidth: spec.params?.width ?? 3,
+    getWidth: width,
+    widthMinPixels: 2,
+    capRounded: true,
+    jointRounded: true,
+    opacity: 0.92,
     visible: spec.visible,
     pickable: false,
-  })
-  // 白色高亮头点：同一 progress 下插值当前位置，光晕 + 核心两层叠出「高亮」效果。
-  const heads = trips.map((t) => ({ position: headPosition(t, currentTime) }))
-  const halo = new ScatterplotLayer({
-    id: `deck-${spec.id}-trips-head-halo`,
-    data: heads,
-    getPosition: (d: { position: [number, number] }) => d.position,
-    getRadius: 12,
-    radiusUnits: 'pixels',
-    getFillColor: [255, 255, 255, 60],
-    visible: spec.visible,
-    pickable: false,
-  })
-  const core = new ScatterplotLayer({
-    id: `deck-${spec.id}-trips-head`,
-    data: heads,
-    getPosition: (d: { position: [number, number] }) => d.position,
-    getRadius: 5,
-    radiusUnits: 'pixels',
-    getFillColor: [255, 255, 255, 255],
-    visible: spec.visible,
-    pickable: false,
-  })
-  return [path, halo, core]
+  }))
+
+  return out
 }
 
 /** 围墙图：面要素拉伸成 3D 半透明围栏（deck 9.3.11 无 WallLayer，PolygonLayer extruded 等效 AOI 块）。
@@ -307,13 +495,17 @@ function makeRadialLayer(spec: DeckChartSpec): ScatterplotLayer {
   })
 }
 
-/** 按 mode 分发出图图层。trips 需要外部传入当前动画进度（客户端 rAF 推进）。 */
-export function makeDeckChartLayers(spec: DeckChartSpec, currentTime = 0): Layer[] {
+/** 按 mode 分发出图图层。trips 需要外部传入当前动画进度（0~1）与可选播放控制项。 */
+export function makeDeckChartLayers(
+  spec: DeckChartSpec,
+  progress = 0,
+  tripsOptions?: TripsRenderOptions,
+): Layer[] {
   switch (spec.mode) {
     case 'arc':
       return [makeArcLayer(spec)]
     case 'trips':
-      return makeTripsLayer(spec, currentTime)
+      return makeTripsLayers(spec, progress, tripsOptions)
     case 'wall':
       return [makeWallLayer(spec)]
     case 'radial':

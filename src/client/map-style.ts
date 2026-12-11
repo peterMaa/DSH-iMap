@@ -48,7 +48,7 @@ export function baseStyle(tiles: string[], labelTiles?: string[]): StyleSpecific
       base: { type: 'raster', tiles, tileSize: 256 },
       // 注记光栅源（天地图 cva_w 等）：地名/路名叠在底图之上、数据层之下。
       ...(hasLabel ? { 'base-label': { type: 'raster' as const, tiles: labelTiles, tileSize: 256 } } : {}),
-      data: { type: 'geojson', data: EMPTY_COLLECTION as never },
+      data: { type: 'geojson', data: EMPTY_COLLECTION as never, generateId: true },
     },
     layers: [
       { id: 'base', type: 'raster', source: 'base' },
@@ -78,7 +78,7 @@ export function fmtCoord(v: number, zoom: number): string {
 /** 保证 data geojson 源 + data-points 图层存在（换过整套样式后按需补挂）。 */
 export function ensureDataLayers(map: MapLibreMap): void {
   if (map.getLayer('data-points')) return
-  if (!map.getSource('data')) map.addSource('data', { type: 'geojson', data: EMPTY_COLLECTION as never })
+  if (!map.getSource('data')) map.addSource('data', { type: 'geojson', data: EMPTY_COLLECTION as never, generateId: true })
   map.addLayer({
     id: 'data-points',
     type: 'circle',

@@ -57,7 +57,7 @@ export const DECK_FROM = 100_000
 export const CHOICE_FROM = 50_000
 
 /** deck.gl 专属特效模式（maplibre 做不了），恒走 deck。 */
-export const DECK_EFFECT_MODES: ReadonlySet<DisplayMode> = new Set(['arc', 'trips', 'wall', 'radial'])
+export const DECK_EFFECT_MODES: ReadonlySet<DisplayMode> = new Set(['arc', 'trips', 'wall', 'radial', 'tile3d'])
 
 export function pickRenderer(spec: RenderSpec): Renderer {
   if (spec.dataFormat === 'arrow') return 'deck' // 硬规则：Arrow 只能 deck

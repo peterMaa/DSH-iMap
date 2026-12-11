@@ -37,6 +37,57 @@ export interface ExtendedDatasetInfo extends DatasetInfo {
   note?: string
   sheetName?: string
   sheets?: string[]
+  /** 数据形态建议展示方式（如原生 Deck.gl Trips JSON 自动启用 'trips' 模式）。 */
+  suggestedMode?: 'trips'
+}
+
+/**
+ * 识别并转换 Deck.gl 原生 Trips JSON 数组：
+ * `[{ path: [[lng, lat, z?], ...], timestamps: [t0, t1, ...], vendor?: 0|1, ... }]`
+ * 若匹配则返回标准 GeoJSON FeatureCollection（LineString + properties.timestamps），否则返回 null。
+ */
+export function tryParseDeckTripsJson(parsed: unknown): GeoJson | null {
+  if (!Array.isArray(parsed) || parsed.length === 0) return null
+  const first = parsed[0]
+  if (!first || typeof first !== 'object') return null
+  const rec = first as Record<string, unknown>
+  if (!Array.isArray(rec.path) || rec.path.length < 2) return null
+  const firstCoord = rec.path[0]
+  if (!Array.isArray(firstCoord) || firstCoord.length < 2 || !Number.isFinite(Number(firstCoord[0])) || !Number.isFinite(Number(firstCoord[1]))) {
+    return null
+  }
+  const features: Array<{ type: 'Feature'; geometry: { type: 'LineString'; coordinates: number[][] }; properties: Record<string, unknown> }> = []
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') continue
+    const obj = item as Record<string, unknown>
+    if (!Array.isArray(obj.path) || obj.path.length < 2) continue
+    const coords: number[][] = []
+    let valid = true
+    for (const pt of obj.path) {
+      if (!Array.isArray(pt) || pt.length < 2) { valid = false; break }
+      const lng = Number(pt[0])
+      const lat = Number(pt[1])
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) { valid = false; break }
+      if (pt.length >= 3 && Number.isFinite(Number(pt[2]))) {
+        coords.push([lng, lat, Number(pt[2])])
+      } else {
+        coords.push([lng, lat])
+      }
+    }
+    if (!valid || coords.length < 2) continue
+    const props: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === 'path') continue
+      props[k] = v
+    }
+    features.push({
+      type: 'Feature',
+      geometry: { type: 'LineString', coordinates: coords },
+      properties: props,
+    })
+  }
+  if (features.length === 0) return null
+  return { type: 'FeatureCollection', features }
 }
 
 function countFeatures(geojson: GeoJson): number {
@@ -147,9 +198,15 @@ export async function loadDataset(source: string, opts: LoadDatasetOptions = {})
     const count = countFeatures(res.geojson)
     return { name: displayName, geojson: res.geojson, featureCount: count, note: res.note }
   }
-  // 默认按 GeoJSON 文本解析
+  // 默认按 GeoJSON / Deck.gl Trips JSON 文本解析
   const raw = await readDatasetText(source)
-  const geojson = JSON.parse(raw) as GeoJson
+  const parsed = JSON.parse(raw) as unknown
+  const tripsFc = tryParseDeckTripsJson(parsed)
+  if (tripsFc) {
+    const count = countFeatures(tripsFc)
+    return { name: displayName, geojson: tripsFc, featureCount: count, suggestedMode: 'trips', note: 'Deck.gl Trips 轨迹数据' }
+  }
+  const geojson = parsed as GeoJson
   const count = countFeatures(geojson)
   return { name: displayName, geojson, featureCount: count }
 }

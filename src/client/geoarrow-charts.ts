@@ -21,7 +21,7 @@ import type { Layer } from '@deck.gl/core'
 import type { Table } from 'apache-arrow'
 import type { FeatureCollection } from 'geojson'
 import { geojsonFamilies, geometryKindOf, hexToRgb, rawLineData, rawPointData, rawPolygonData } from './geoarrow-utils.js'
-import { NO_DATA_COLOR, type ThematicSpec } from './gis-types.js'
+import { NO_DATA_COLOR, type LayerVisualStyle, type ThematicSpec } from './gis-types.js'
 
 export interface GeoArrowSpec {
   id: string
@@ -33,6 +33,8 @@ export interface GeoArrowSpec {
   earcutWorkerUrl?: string | null
   /** 专题配色：设置后每个要素按字段值取色，覆盖 color。 */
   thematic?: ThematicSpec
+  /** 地图样式面板配置的视觉样式（透明度 / 描边宽 / 边界显隐 / 色板 / 线条填充色）。 */
+  visualStyle?: LayerVisualStyle
 }
 
 /** #[rgb] / #rrggbb → [r,g,b]（失败回中性灰）。 */
@@ -90,18 +92,43 @@ function lutAccessor(lut: Uint8Array): (o: unknown, info: { index: number }) => 
   }
 }
 
-/** 面图层填充色 accessor：180 透明度的专题查表（无该字段则退回单色）。 */
-function polygonFillAccessor(table: Table, spec: ThematicSpec): unknown {
-  const lut = thematicLut(table, spec, 180)
-  return lut ? lutAccessor(lut) : null
+/** 按循环色板构造逐行 RGBA 查找表（无专题配色且存在 visualStyle.palette 时生效）。 */
+function paletteLut(numRows: number, palette: readonly string[], alpha: number): Uint8Array {
+  const rgbs = palette.map(rgbOf)
+  const n = rgbs.length
+  const out = new Uint8Array(numRows * 4)
+  for (let i = 0; i < numRows; i++) {
+    const rgb = rgbs[i % n]!
+    const o = i * 4
+    out[o] = rgb[0]; out[o + 1] = rgb[1]; out[o + 2] = rgb[2]; out[o + 3] = alpha
+  }
+  return out
 }
 
 /** 按几何类型构造 GeoArrow 图层：点 → Scatterplot；线 → Path；面 → Polygon。 */
 export function makeGeoArrowLayers(spec: GeoArrowSpec, table: Table): Layer[] {
-  const [r, g, b] = hexToRgb(spec.color)
-  // 专题配色：预算逐行 RGBA 查表（见 thematicLut）。字段不在 Arrow schema 里 → 退回单色。
-  const lut = spec.thematic ? thematicLut(table, spec.thematic, 255) : null
-  const fillAccessor = lut ? lutAccessor(lut) : [r, g, b, 255]
+  const vs = spec.visualStyle
+  const [fr, fg, fb] = hexToRgb(vs?.fillColor ?? spec.color)
+  const [sr, sg, sb] = hexToRgb(vs?.strokeColor ?? spec.color)
+  const fillAlpha = vs ? Math.max(0, Math.min(255, Math.round(vs.fillOpacity * 255))) : 180
+  const pointAlpha = vs ? Math.max(0, Math.min(255, Math.round(vs.fillOpacity * 255))) : 255
+  const showBorder = vs ? vs.showBorder : true
+  const strokeWidth = vs ? vs.strokeWidth : 1
+  const lineWidth = vs ? vs.strokeWidth : 2
+  const palette = !spec.thematic && vs?.palette && vs.palette.length > 0 ? vs.palette : null
+
+  const pointLut = spec.thematic
+    ? thematicLut(table, spec.thematic, pointAlpha)
+    : palette
+      ? paletteLut(table.numRows, palette, pointAlpha)
+      : null
+  const pointFillAccessor = pointLut ? lutAccessor(pointLut) : [fr, fg, fb, pointAlpha]
+  const lineLut = spec.thematic
+    ? thematicLut(table, spec.thematic, 255)
+    : palette
+      ? paletteLut(table.numRows, palette, 255)
+      : null
+  const lineAccessor = lineLut ? lutAccessor(lineLut) : [sr, sg, sb, 255]
   const kind = geometryKindOf(table)
   const common = {
     id: `deck-${spec.id}-raw`,
@@ -112,20 +139,39 @@ export function makeGeoArrowLayers(spec: GeoArrowSpec, table: Table): Layer[] {
     pickable: true,
   }
   if (kind === 'point') {
-    return [new GeoArrowScatterplotLayer({ ...common, getFillColor: fillAccessor as never, getRadius: spec.radius ?? 4, radiusUnits: 'pixels' })]
+    return [new GeoArrowScatterplotLayer({
+      ...common,
+      stroked: showBorder && strokeWidth > 0,
+      getFillColor: pointFillAccessor as never,
+      getLineColor: [sr, sg, sb, 255] as never,
+      getLineWidth: strokeWidth,
+      lineWidthUnits: 'pixels',
+      getRadius: spec.radius ?? 4,
+      radiusUnits: 'pixels',
+    })]
   }
   if (kind === 'line') {
-    return [new GeoArrowPathLayer({ ...common, getColor: fillAccessor as never, getWidth: 2, widthUnits: 'pixels' })]
+    return [new GeoArrowPathLayer({
+      ...common,
+      visible: spec.visible && showBorder,
+      getColor: lineAccessor as never,
+      getWidth: lineWidth,
+      widthUnits: 'pixels',
+    })]
   }
   if (kind === 'polygon') {
+    const polyLut = spec.thematic
+      ? thematicLut(table, spec.thematic, fillAlpha)
+      : palette
+        ? paletteLut(table.numRows, palette, fillAlpha)
+        : null
     return [new GeoArrowPolygonLayer({
       ...common,
       filled: true,
-      stroked: true,
-      // 填充单独算一张 180 透明度的查表（面不透明会盖住底图）；只算这一次，不重复。
-      getFillColor: (spec.thematic ? polygonFillAccessor(table, spec.thematic) : [r, g, b, 180]) as never,
-      getLineColor: fillAccessor as never,
-      getLineWidth: 1,
+      stroked: showBorder && strokeWidth > 0,
+      getFillColor: (polyLut ? lutAccessor(polyLut) : [fr, fg, fb, fillAlpha]) as never,
+      getLineColor: [sr, sg, sb, 255] as never,
+      getLineWidth: strokeWidth,
       lineWidthUnits: 'pixels',
       // 自托管 earcut worker（worker 线程池并行剖分，百万面可用）；拿不到则主线程 earcut 兜底。
       earcutWorkerUrl: spec.earcutWorkerUrl ?? null,
@@ -137,12 +183,28 @@ export function makeGeoArrowLayers(spec: GeoArrowSpec, table: Table): Layer[] {
 /** 全量物化/混合几何的 geojson → deck 原始层：按几何族**一族一层**（点/线/面各自子层），
  *  混合数据不再只画第一种几何；子层 id 带 `-raw-<kind>` 后缀供点击按族定位过滤数组。 */
 export function makeRawGeojsonLayers(spec: GeoArrowSpec, geojson: FeatureCollection): Layer[] {
-  const [r, g, b] = hexToRgb(spec.color)
+  const vs = spec.visualStyle
+  const [fr, fg, fb] = hexToRgb(vs?.fillColor ?? spec.color)
+  const [sr, sg, sb] = hexToRgb(vs?.strokeColor ?? spec.color)
+  const fillAlpha = vs ? Math.max(0, Math.min(255, Math.round(vs.fillOpacity * 255))) : 180
+  const pointAlpha = vs ? Math.max(0, Math.min(255, Math.round(vs.fillOpacity * 255))) : 255
+  const showBorder = vs ? vs.showBorder : true
+  const strokeWidth = vs ? vs.strokeWidth : 1
+  const lineWidth = vs ? vs.strokeWidth : 2
+  const paletteRgbs = !spec.thematic && vs?.palette && vs.palette.length > 0 ? vs.palette.map(rgbOf) : null
   // 专题配色：逐要素按属性取值（这条路径的数据量在阈值以内，直接逐帧查表可接受）。
   const pick = spec.thematic ? compileThematic(spec.thematic) : null
   const field = spec.thematic?.field
-  const colorOf = (f: { properties?: Record<string, unknown> | null }): [number, number, number] =>
-    (pick && field ? pick(f.properties?.[field]) : [r, g, b])
+  const fillColorOf = (f: { properties?: Record<string, unknown> | null }, idx: number): [number, number, number] => {
+    if (pick && field) return pick(f.properties?.[field])
+    if (paletteRgbs) return paletteRgbs[idx % paletteRgbs.length]!
+    return [fr, fg, fb]
+  }
+  const lineColorOf = (f: { properties?: Record<string, unknown> | null }, idx: number): [number, number, number] => {
+    if (pick && field) return pick(f.properties?.[field])
+    if (paletteRgbs) return paletteRgbs[idx % paletteRgbs.length]!
+    return [sr, sg, sb]
+  }
   const alphaOf = (base: [number, number, number], a: number): [number, number, number, number] => [base[0], base[1], base[2], a]
   const out: Layer[] = []
   for (const kind of geojsonFamilies(geojson)) {
@@ -152,10 +214,10 @@ export function makeRawGeojsonLayers(spec: GeoArrowSpec, geojson: FeatureCollect
         id,
         data: rawLineData(geojson),
         getPath: (f) => f.geometry.coordinates,
-        getColor: (f) => alphaOf(colorOf(f), 255) as never,
-        getWidth: 2,
+        getColor: (f, info) => alphaOf(lineColorOf(f, info.index), 255) as never,
+        getWidth: lineWidth,
         widthUnits: 'pixels',
-        visible: spec.visible,
+        visible: spec.visible && showBorder,
         pickable: true,
       }))
     } else if (kind === 'polygon') {
@@ -163,9 +225,10 @@ export function makeRawGeojsonLayers(spec: GeoArrowSpec, geojson: FeatureCollect
         id,
         data: rawPolygonData(geojson),
         getPolygon: (f) => f.geometry.coordinates,
-        getFillColor: (f) => alphaOf(colorOf(f), 180) as never,
-        getLineColor: (f) => alphaOf(colorOf(f), 255) as never,
-        getLineWidth: 1,
+        stroked: showBorder && strokeWidth > 0,
+        getFillColor: (f, info) => alphaOf(fillColorOf(f, info.index), fillAlpha) as never,
+        getLineColor: [sr, sg, sb, 255] as never,
+        getLineWidth: strokeWidth,
         lineWidthUnits: 'pixels',
         visible: spec.visible,
         pickable: true,
@@ -175,7 +238,11 @@ export function makeRawGeojsonLayers(spec: GeoArrowSpec, geojson: FeatureCollect
         id,
         data: rawPointData(geojson),
         getPosition: (f) => f.geometry.coordinates as [number, number],
-        getFillColor: (f) => alphaOf(colorOf(f), 255) as never,
+        stroked: showBorder && strokeWidth > 0,
+        getFillColor: (f, info) => alphaOf(fillColorOf(f, info.index), pointAlpha) as never,
+        getLineColor: [sr, sg, sb, 255] as never,
+        getLineWidth: strokeWidth,
+        lineWidthUnits: 'pixels',
         getRadius: spec.radius ?? 4,
         radiusUnits: 'pixels',
         visible: spec.visible,

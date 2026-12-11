@@ -13,6 +13,7 @@ export interface LegendSource {
   visible?: boolean
   color?: string
   fillColor?: string
+  visualStyle?: { fillColor?: string; strokeColor?: string; showBorder?: boolean }
   geometryTypes?: string[]
   materialized?: boolean
   featureCount?: number
@@ -53,8 +54,10 @@ export function legendItemsFromLayers(
     if (layer.visible === false) continue
     if (selected && !selected.has(layer.id)) continue
     const kind = kindOf(layer.geometryTypes)
-    const fill = layer.fillColor ?? layer.color ?? '#f97316'
-    const stroke = layer.color ?? fill
+    const fill = layer.visualStyle?.fillColor ?? layer.fillColor ?? layer.color ?? '#f97316'
+    const stroke = layer.visualStyle?.showBorder === false
+      ? fill
+      : (layer.visualStyle?.strokeColor ?? layer.color ?? fill)
     const sampled = layer.materialized === false && layer.totalCount != null && layer.featureCount != null
       && layer.totalCount > layer.featureCount
     items.push({

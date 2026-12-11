@@ -14,7 +14,14 @@
  */
 import { MapboxOverlay } from '@deck.gl/mapbox'
 import type { Layer as DeckLayer } from '@deck.gl/core'
-import { makeDeckChartLayers, tripsProgress, type DeckChartSpec } from '../deck-charts.js'
+import {
+  formatTripsTimestamp,
+  makeDeckChartLayers,
+  prepareTripsDataset,
+  tripsProgress,
+  type DeckChartSpec,
+  type PreparedTripsDataset,
+} from '../deck-charts.js'
 import { makeGeoArrowLayers, makeRawGeojsonLayers, type GeoArrowSpec } from '../geoarrow-charts.js'
 import { makeSelectionLayers } from '../deck-selection.js'
 import { tableFromIPC, type Table } from 'apache-arrow'
@@ -54,6 +61,27 @@ export interface DeckPickHit {
   index: number
 }
 
+/** 轨迹动画播放条状态快照（由 DeckController 维护，供底部 TripsPlaybackBar 订阅）。 */
+export interface TripsPlaybackSnapshot {
+  /** 是否存在至少一个可见的 trips 图层。 */
+  active: boolean
+  playing: boolean
+  /** 当前全局播放进度（0~1）。 */
+  progress: number
+  /** 播放倍速（0.5 / 1 / 2 / 5 / 10）。 */
+  speedMultiplier: number
+  /** 拖尾占周期比例（0.05 ~ 0.6）。 */
+  trailFraction: number
+  /** 是否叠加半透明全路径静态底线。 */
+  showBasePath: boolean
+  /** 播完是否循环。 */
+  loop: boolean
+  /** 主轨迹图层格式化后的当前时间读数（如 05:56 / 42%）。 */
+  timeLabel: string
+  /** 当前可见的 trips 图层数量。 */
+  layerCount: number
+}
+
 /**
  * deck.gl 运行时控制器。
  *
@@ -81,10 +109,19 @@ export class DeckController {
   /** 最近一次收到的图层摘要列表（refreshRawLayers/syncRawTiers/viewportRefresh/upsertRaw 时更新）。
    *  尾随补拉 / 失败空闲重试据此取「该层最新摘要」重新决策，避免用发起请求时的陈旧闭包。 */
   private lastLayers: LayerSummary[] = []
-  /** 轨迹动画已流逝时间（秒，**不取模**持续累加——相位在 tripsProgress 里乘 speed 后再取模，
-   *  这样相位能真正走到 1、头点到达终点才回绕；若在这里 %1，相位上限会被压成 speed，头点走不到终点）。 */
+  /** 轨迹动画已流逝时间（秒，**不取模**持续累加——相位在 tripsProgress 里乘 speed 后再取模）。 */
   private tripsTime = 0
   private tripsRaf: number | null = null
+  /** 预处理后的轨迹数据缓存（id → PreparedTripsDataset），仅在 upsertOut 时重建，rAF 播放零分配。 */
+  private tripsDatasetCache: Record<string, PreparedTripsDataset> = {}
+  /** 轨迹播放控制态（底部播放条双向同步）。 */
+  private tripsPlaying = true
+  private tripsSpeedMultiplier = 1
+  private tripsTrailFraction = 0.15
+  private tripsShowBasePath = false
+  private tripsLoop = true
+  private tripsListeners: Set<(snap: TripsPlaybackSnapshot) => void> = new Set()
+  private lastTripsNotifyAt = 0
 
   constructor(host: DeckControllerHost) {
     this.host = host
@@ -118,17 +155,32 @@ export class DeckController {
 
   // ---- deck 出图（arc/trips/wall/radial 特效） ----
 
-  /** 构造单个图层的 deck 出图层（缓存到 deckLayerCache）。traps 进度按 speed（默认 0.1，与工具文档一致）推进。 */
+  /** 构造单个图层的 deck 出图层（缓存到 deckLayerCache）。trips 复用预计算缓存并透传播放参数。 */
   private buildLayer(spec: DeckChartSpec): void {
-    const progress = spec.mode === 'trips' ? tripsProgress(this.tripsTime, spec.params?.speed ?? 0.1) : 0
-    this.deckLayerCache[spec.id] = makeDeckChartLayers(spec, progress)
+    if (spec.mode === 'trips') {
+      const prepared = this.tripsDatasetCache[spec.id] ?? prepareTripsDataset(spec.geojson, spec.color)
+      this.tripsDatasetCache[spec.id] = prepared
+      const baseSpeed = spec.params?.speed ?? 0.1
+      const rawPhase = this.tripsTime * baseSpeed
+      const progress = this.tripsLoop
+        ? tripsProgress(this.tripsTime, baseSpeed)
+        : Math.max(0, Math.min(1, rawPhase))
+      const showBasePath = this.tripsShowBasePath || Boolean(spec.params?.basePath)
+      this.deckLayerCache[spec.id] = makeDeckChartLayers(spec, progress, {
+        prepared,
+        trailFraction: this.tripsTrailFraction,
+        showBasePath,
+      })
+      return
+    }
+    this.deckLayerCache[spec.id] = makeDeckChartLayers(spec, 0)
   }
 
-  /** 确保 deck overlay 存在：map 已加载则即时创建（interleaved 需 WebGL painter 就绪），否则交给 map load 回调。 */
+  /** 确保 deck overlay 存在：map 样式已就绪或已加载即创建（MapLibre 的 map.loaded() 在底图瓦片加载中会返回 false）。 */
   ensureOverlay(): MapboxOverlay | null {
     if (this.overlay) return this.overlay
     const map = this.map
-    if (!map || !map.loaded()) return null
+    if (!map || (!map.isStyleLoaded() && !map.loaded())) return null
     try {
       const overlay = new MapboxOverlay({
         interleaved: true,
@@ -172,7 +224,7 @@ export class DeckController {
     overlay.setProps({ layers: sel.length ? [...layers, ...sel] : layers })
   }
 
-  /** deck 命中要素的高亮（几何来自 arrow 行回查 / 本地 geojson 缓存）；空值等同清除。 */
+  /** deck 命中要素的高亮（支持单几何或跨图层多要素 FeatureCollection）；空值等同清除。 */
   setSelection(geometry: unknown): void {
     this.selection = geometry ?? null
     this.syncLayers()
@@ -185,12 +237,21 @@ export class DeckController {
     this.syncLayers()
   }
 
-  /** 注册/更新一个 deck 出图层：登记 spec + 重建缓存 + 下发；轨迹层则启动动画循环。 */
+  /** 注册/更新一个 deck 出图层：登记 spec + 预处理轨迹缓存 + 重建层 + 下发；轨迹层则启动动画循环。 */
   upsertOut(spec: DeckChartSpec): void {
     this.deckRegistry[spec.id] = spec
+    if (spec.mode === 'trips') {
+      this.tripsDatasetCache[spec.id] = prepareTripsDataset(spec.geojson, spec.color)
+      if (spec.params?.basePath !== undefined) {
+        this.tripsShowBasePath = Boolean(spec.params.basePath)
+      }
+    } else {
+      delete this.tripsDatasetCache[spec.id]
+    }
     this.buildLayer(spec)
     this.syncLayers()
     this.startTripsLoop()
+    this.notifyTripsListeners(true)
   }
 
   /** 移除一个 deck 出图层（模式切回 maplibre / 图层删除）。同时清掉 raw 三件套与 raw 运行期取数状态
@@ -199,11 +260,14 @@ export class DeckController {
     const rt = this.rawGet(id)
     if (!this.deckRegistry[id] && !this.deckLayerCache[id] && rt?.spec == null
       && !(rt?.hasRuntime() ?? false) && !(rt?.managed ?? false)) return
+    const wasTrips = this.deckRegistry[id]?.mode === 'trips'
     delete this.deckRegistry[id]
     delete this.deckLayerCache[id]
+    delete this.tripsDatasetCache[id]
     if (rt) rt.clearRetryTimer()
     this.raw.delete(id)
     this.syncLayers()
+    if (wasTrips) this.notifyTripsListeners(true)
   }
 
   /** 清掉某 id 的「deck 原始数据路径」（arrow/geojson）注册表与表缓存：切到 deck 出图 / maplibre 形态前调用，
@@ -217,7 +281,10 @@ export class DeckController {
   /** 清掉某 id 的「deck 出图」注册表（arc/trips/wall/radial）：切到 raw / maplibre 形态前调用，
    *  防止 trips 动画/同步循环每帧把旧出图层覆盖回 deckLayerCache（把新 raw 层顶掉）。 */
   clearOut(id: string): void {
+    const wasTrips = this.deckRegistry[id]?.mode === 'trips'
     delete this.deckRegistry[id]
+    delete this.tripsDatasetCache[id]
+    if (wasTrips) this.notifyTripsListeners(true)
   }
 
   // ---- deck 原始数据路径（>10 万点图层 / arrow 大文件） ----
@@ -331,15 +398,16 @@ export class DeckController {
     }
   }
 
-  /** raw deck 图层的统一 spec 构造（颜色/可见性/半径 + 面图层的自托管 earcut worker URL）。 */
+  /** raw deck 图层的统一 spec 构造（颜色/可见性/半径 + 地图样式 + 面图层的自托管 earcut worker URL）。 */
   private rawArrowSpec(s: LayerSummary): GeoArrowSpec {
     return {
       id: s.id,
-      color: s.fillColor ?? s.color,
+      color: s.visualStyle?.fillColor ?? s.fillColor ?? s.color,
       visible: s.visible,
       radius: s.pointRadius,
       // 专题配色：断点与颜色由 host 算好，这里只把配置带给图层构造（见 thematicLut）。
       ...(s.thematic ? { thematic: s.thematic } : {}),
+      ...(s.visualStyle ? { visualStyle: s.visualStyle } : {}),
       earcutWorkerUrl: sessionUrl(this.host.getSessionId(), '/webgis/earcut-worker.js'),
     }
   }
@@ -481,12 +549,12 @@ export class DeckController {
     this.refreshRawLayers(layers, false)
   }
 
-  /** 重建 raw deck 图层（可见性/颜色变更时用缓存数据，避免重新拉取）。geojson 从 host.getCachedData 读（与 dataCache 同一份）。 */
+  /** 重建 raw deck 图层（可见性/颜色/地图样式变更时用缓存数据，避免重新拉取）。geojson 从 host.getCachedData 读（与 dataCache 同一份）。 */
   rebuildRaw(s: LayerSummary): void {
     const rt = this.rawGet(s.id)
     const existing = rt?.spec
     if (!rt || !existing) return
-    const spec = { ...existing, ...this.rawArrowSpec(s) }
+    const spec = this.rawArrowSpec(s)
     const table = rt.table
     const geojson = this.host.getCachedData?.(s.id)
     if (table) this.deckLayerCache[s.id] = makeGeoArrowLayers(spec, table)
@@ -511,27 +579,152 @@ export class DeckController {
     }
   }
 
-  /** 是否还有可见的轨迹图层（驱动动画循环）。 */
-  private hasVisibleTrips(): boolean {
-    return Object.values(this.deckRegistry).some((s) => s.mode === 'trips' && s.visible)
+  /** 可见的轨迹图层列表（按注册顺序）。 */
+  private visibleTripsSpecs(): DeckChartSpec[] {
+    return Object.values(this.deckRegistry).filter((s) => s.mode === 'trips' && s.visible)
   }
 
-  /** 轨迹动画循环：rAF 推进 tripsTime → 重建轨迹层 → 下发；无可见轨迹时自停。 */
+  /** 是否还有可见的轨迹图层（驱动动画循环）。 */
+  private hasVisibleTrips(): boolean {
+    return this.visibleTripsSpecs().length > 0
+  }
+
+  /** 构造当前轨迹播放状态快照（供底部 TripsPlaybackBar 渲染）。 */
+  getTripsSnapshot(): TripsPlaybackSnapshot {
+    const visible = this.visibleTripsSpecs()
+    const primary = visible[0]
+    const baseSpeed = primary?.params?.speed ?? 0.1
+    const rawPhase = this.tripsTime * baseSpeed
+    const progress = this.tripsLoop
+      ? tripsProgress(this.tripsTime, baseSpeed)
+      : Math.max(0, Math.min(1, rawPhase))
+    const ds = primary ? this.tripsDatasetCache[primary.id] : undefined
+    return {
+      active: visible.length > 0,
+      playing: this.tripsPlaying,
+      progress,
+      speedMultiplier: this.tripsSpeedMultiplier,
+      trailFraction: this.tripsTrailFraction,
+      showBasePath: this.tripsShowBasePath || Boolean(primary?.params?.basePath),
+      loop: this.tripsLoop,
+      timeLabel: formatTripsTimestamp(ds, progress),
+      layerCount: visible.length,
+    }
+  }
+
+  /** 订阅轨迹播放条快照（立即推送一次初始态，返回取消订阅函数）。 */
+  onTripsSnapshot(cb: (snap: TripsPlaybackSnapshot) => void): () => void {
+    this.tripsListeners.add(cb)
+    cb(this.getTripsSnapshot())
+    return () => {
+      this.tripsListeners.delete(cb)
+    }
+  }
+
+  private notifyTripsListeners(force = false): void {
+    if (this.tripsListeners.size === 0) return
+    const now = performance.now()
+    if (!force && now - this.lastTripsNotifyAt < 65) return
+    this.lastTripsNotifyAt = now
+    const snap = this.getTripsSnapshot()
+    for (const cb of this.tripsListeners) {
+      try { cb(snap) } catch { /* ignore */ }
+    }
+  }
+
+  /** 立刻按当前 tripsTime / 选项重绘全部轨迹层（暂停或拖动时间轴时也能即时响应）。 */
+  private redrawTripsNow(): void {
+    for (const spec of Object.values(this.deckRegistry)) {
+      if (spec.mode !== 'trips') continue
+      this.buildLayer(spec)
+    }
+    this.syncLayers()
+  }
+
+  /** 播放 / 暂停切换。 */
+  setTripsPlaying(playing: boolean): void {
+    this.tripsPlaying = playing
+    if (playing) {
+      // 非循环模式下若已播到终点，再次点击播放从头开始
+      const primary = this.visibleTripsSpecs()[0]
+      const baseSpeed = primary?.params?.speed ?? 0.1
+      if (!this.tripsLoop && this.tripsTime * baseSpeed >= 1) {
+        this.tripsTime = 0
+      }
+      this.startTripsLoop()
+    } else if (this.tripsRaf != null) {
+      cancelAnimationFrame(this.tripsRaf)
+      this.tripsRaf = null
+    }
+    this.notifyTripsListeners(true)
+  }
+
+  /** 手动拖动时间轴到指定进度（0~1）。 */
+  setTripsProgress(progress: number): void {
+    const p = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0))
+    const primary = this.visibleTripsSpecs()[0]
+    const baseSpeed = Math.max(1e-4, primary?.params?.speed ?? 0.1)
+    this.tripsTime = p / baseSpeed
+    this.redrawTripsNow()
+    this.notifyTripsListeners(true)
+  }
+
+  /** 设置播放倍速（0.25~20）。 */
+  setTripsSpeedMultiplier(mult: number): void {
+    if (!Number.isFinite(mult) || mult <= 0) return
+    this.tripsSpeedMultiplier = Math.max(0.25, Math.min(20, mult))
+    this.notifyTripsListeners(true)
+  }
+
+  /** 设置拖尾占周期比例（0.03~0.8）。 */
+  setTripsTrailFraction(frac: number): void {
+    if (!Number.isFinite(frac)) return
+    this.tripsTrailFraction = Math.max(0.03, Math.min(0.8, frac))
+    this.redrawTripsNow()
+    this.notifyTripsListeners(true)
+  }
+
+  /** 切换是否叠加半透明全路径静态底线。 */
+  setTripsShowBasePath(show: boolean): void {
+    this.tripsShowBasePath = show
+    // 同步清理图层级 basePath 覆盖，让开关可双向生效
+    for (const spec of Object.values(this.deckRegistry)) {
+      if (spec.mode === 'trips' && spec.params?.basePath !== undefined) {
+        spec.params = { ...spec.params, basePath: show ? 1 : 0 }
+      }
+    }
+    this.redrawTripsNow()
+    this.notifyTripsListeners(true)
+  }
+
+  /** 切换循环播放。 */
+  setTripsLoop(loop: boolean): void {
+    this.tripsLoop = loop
+    this.notifyTripsListeners(true)
+  }
+
+  /** 轨迹动画循环：rAF 推进 tripsTime → 复用预计算缓存更新 TripsLayer currentTime → 下发；无可见轨迹或暂停时自停。 */
   private startTripsLoop(): void {
     if (this.tripsRaf != null) return
-    if (!this.hasVisibleTrips()) return
+    if (!this.tripsPlaying || !this.hasVisibleTrips()) return
     let last = performance.now()
     const step = (now: number): void => {
       const dt = Math.min(0.1, (now - last) / 1000)
       last = now
-      // 只累加、不取模：相位换算在 tripsProgress（乘 speed 再 %1）。取模会截断相位到 speed，头点走不到终点。
-      this.tripsTime += dt
-      for (const [id, spec] of Object.entries(this.deckRegistry)) {
-        if (spec.mode !== 'trips') continue
-        this.buildLayer(spec)
+      this.tripsTime += dt * this.tripsSpeedMultiplier
+      const primary = this.visibleTripsSpecs()[0]
+      const baseSpeed = primary?.params?.speed ?? 0.1
+      if (!this.tripsLoop && this.tripsTime * baseSpeed >= 1) {
+        this.tripsTime = 1 / Math.max(1e-4, baseSpeed)
+        this.tripsPlaying = false
+        this.redrawTripsNow()
+        this.tripsRaf = null
+        this.notifyTripsListeners(true)
+        return
       }
-      this.syncLayers()
-      if (this.hasVisibleTrips()) this.tripsRaf = requestAnimationFrame(step)
+      this.redrawTripsNow()
+      this.notifyTripsListeners(false)
+      if (this.tripsPlaying && this.hasVisibleTrips()) this.tripsRaf = requestAnimationFrame(step)
       else this.tripsRaf = null
     }
     this.tripsRaf = requestAnimationFrame(step)
@@ -542,6 +735,8 @@ export class DeckController {
   dispose(): void {
     if (this.tripsRaf != null) cancelAnimationFrame(this.tripsRaf)
     this.tripsRaf = null
+    this.tripsDatasetCache = {}
+    this.tripsListeners.clear()
     for (const rt of this.raw.values()) rt.clearRetryTimer()
     this.raw.clear()
     this.selection = null

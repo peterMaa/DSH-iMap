@@ -80,3 +80,29 @@ test('layoutBoxes：矩形都在画布内，标题在最上，图例/比例尺/�
     assert.ok(row.x >= ly.legend.box.x && row.y >= ly.legend.box.y, '图例行在 box 内')
   }
 })
+
+test('legendItemsFromLayers：优先读取 visualStyle 填充色与描边色', () => {
+  const items = legendItemsFromLayers([
+    {
+      id: 'styled_1',
+      name: '区划',
+      visible: true,
+      color: '#3b82f6',
+      fillColor: '#60a5fa',
+      visualStyle: { fillColor: '#f472b6', strokeColor: '#ec4899', showBorder: true },
+      geometryTypes: ['Polygon'],
+    },
+    {
+      id: 'styled_2',
+      name: '无边界区划',
+      visible: true,
+      color: '#3b82f6',
+      visualStyle: { fillColor: '#4ade80', strokeColor: '#15803d', showBorder: false },
+      geometryTypes: ['Polygon'],
+    },
+  ])
+  assert.equal(items[0].fill, '#f472b6')
+  assert.equal(items[0].stroke, '#ec4899')
+  assert.equal(items[1].fill, '#4ade80')
+  assert.equal(items[1].stroke, '#4ade80')
+})
