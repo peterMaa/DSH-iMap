@@ -1548,6 +1548,27 @@ export function LayerPanel(props: {
               type="button"
               className={styles.layerMenuItem}
               onClick={() => {
+                void action({ action: 'group-move', groupId: groupMenu.group.id, direction: 'up' })
+                setGroupMenu(null)
+              }}
+            >
+              {props.t('layer.groupMoveUp')}
+            </button>
+            <button
+              type="button"
+              className={styles.layerMenuItem}
+              onClick={() => {
+                void action({ action: 'group-move', groupId: groupMenu.group.id, direction: 'down' })
+                setGroupMenu(null)
+              }}
+            >
+              {props.t('layer.groupMoveDown')}
+            </button>
+            <div className={styles.layerMenuDivider} />
+            <button
+              type="button"
+              className={styles.layerMenuItem}
+              onClick={() => {
                 setNameModal({ kind: 'rename-group', targetId: groupMenu.group.id, value: groupMenu.group.name })
                 setGroupMenu(null)
               }}

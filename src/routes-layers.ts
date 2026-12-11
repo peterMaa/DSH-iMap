@@ -71,6 +71,7 @@ export const handleLayerAction: RouteHandler = (req, res, _url, _pathname, _sess
         opacity?: unknown
         zOffset?: unknown
         pointSize?: unknown
+        direction?: unknown
       }
       const id = typeof data.id === 'string' ? data.id : ''
       const action = typeof data.action === 'string' ? data.action : ''
@@ -142,6 +143,30 @@ export const handleLayerAction: RouteHandler = (req, res, _url, _pathname, _sess
         }
         state.layers = state.layers.filter((l) => l.groupId !== gid)
         return void json(res, { ok: true, groupId: gid, removedCount: removed.length, message: `已移除分组及 ${removed.length} 个图层` })
+      }
+      if (action === 'group-move') {
+        const gid = typeof data.groupId === 'string' ? data.groupId : ''
+        const dir = data.direction === 'up' ? -1 : data.direction === 'down' ? 1 : 0
+        if (dir === 0) return void jsonError(res, 400, 'group-move 需要 direction: up | down')
+        const idx = state.layerGroups.findIndex((g) => g.id === gid)
+        if (idx < 0) return void jsonError(res, 404, '未找到指定分组')
+        const target = idx + dir
+        if (target < 0 || target >= state.layerGroups.length) {
+          return void json(res, { ok: true, groupId: gid, moved: false, message: '已在边界，无需移动' })
+        }
+        // 交换分组顺序
+        const groups = state.layerGroups
+        const grpA = groups[idx]!
+        const grpB = groups[target]!
+        groups[idx] = grpB; groups[target] = grpA
+        // 图层数组里两组成员整体互换位置，保持组内相对顺序
+        const layersA = state.layers.filter((l) => l.groupId === gid)
+        const layersB = state.layers.filter((l) => l.groupId === grpB.id)
+        const rest = state.layers.filter((l) => l.groupId !== gid && l.groupId !== grpB.id)
+        const anchorIdx = state.layers.findIndex((l) => l.groupId === gid || l.groupId === grpB.id)
+        const insertBlock = target < idx ? [...layersB, ...layersA] : [...layersA, ...layersB]
+        state.layers = [...rest.slice(0, Math.max(0, anchorIdx)), ...insertBlock, ...rest.slice(Math.max(0, anchorIdx))]
+        return void json(res, { ok: true, groupId: gid, moved: true, message: `分组已${dir < 0 ? '上移' : '下移'}` })
       }
 
       const layer = state.layers.find((l) => l.id === id)
